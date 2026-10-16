@@ -1,8 +1,9 @@
+import unicodedata
 from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Request
-from pydantic import AwareDatetime, BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictInt, field_validator
 
 from app import reservations
 from app.phone import normalize_phone
@@ -11,20 +12,34 @@ from app.slots import reject
 router = APIRouter()
 
 
+NAME_MAX = 80
+# Control, format, and line/paragraph separator characters never belong in a person's name.
+_FORBIDDEN_NAME_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+
+
 class ReservationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     phone: str
-    name: str = Field(min_length=1, max_length=100)
-    resource_id: int
-    service_id: int
+    name: str
+    resource_id: StrictInt
+    service_id: StrictInt
     starts_at: AwareDatetime
 
     @field_validator("name")
     @classmethod
-    def strip_name(cls, value: str) -> str:
-        return value.strip()
+    def plain_text_name(cls, value: str) -> str:
+        value = value.strip()
+        if not 1 <= len(value) <= NAME_MAX:
+            raise ValueError(f"name must be 1-{NAME_MAX} characters")
+        if any(unicodedata.category(ch) in _FORBIDDEN_NAME_CATEGORIES for ch in value):
+            raise ValueError("name must be plain text")
+        return value
 
 
 class RescheduleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     starts_at: AwareDatetime
 
 
@@ -89,6 +104,61 @@ def reschedule_reservation(request: Request, reservation_id: UUID, body: Resched
 def cancel_reservation(request: Request, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
+        return reservations.cancel(conn, settings, now, reservation_id)
+
+
+# --- customer-scoped routes: the phone in the path is the only identity ---------------
+# Callers (the WhatsApp assistant) pass the sender's phone, never a model-supplied value.
+# A reservation of another phone answers 404, exactly like a missing one.
+
+
+def _customer_phone(phone: str) -> str:
+    try:
+        return normalize_phone(phone)
+    except ValueError:
+        raise reject("invalid_phone") from None
+
+
+@router.get("/customers/{phone}/reservations")
+def list_customer_reservations(request: Request, phone: str):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        return reservations.list_active(conn, settings, _customer_phone(phone), now)
+
+
+@router.get("/customers/{phone}/reservations/{reservation_id}")
+def get_customer_reservation(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, _ = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
+        return reservations.fetch(conn, settings, reservation_id)
+
+
+@router.post("/customers/{phone}/reservations/{reservation_id}/payment-link")
+def new_customer_payment_link(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
+        return reservations.refresh_payment_link(
+            conn, settings, request.app.state.mp, now, reservation_id
+        )
+
+
+@router.post("/customers/{phone}/reservations/{reservation_id}/reschedule")
+def reschedule_customer_reservation(
+    request: Request, phone: str, reservation_id: UUID, body: RescheduleIn
+):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
+        return reservations.reschedule(conn, settings, now, reservation_id, body.starts_at)
+
+
+@router.post("/customers/{phone}/reservations/{reservation_id}/cancel")
+def cancel_customer_reservation(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
         return reservations.cancel(conn, settings, now, reservation_id)
 
 

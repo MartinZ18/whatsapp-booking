@@ -5,7 +5,7 @@ booking API (`X-API-Key` header). Four workflows live in `workflows/`:
 
 | File | Trigger | What it does |
 |------|---------|--------------|
-| `whatsapp-assistant.json` | WhatsApp Trigger (inbound messages) | AI Agent (Groq) books, reschedules and cancels through HTTP tools and replies on WhatsApp |
+| `whatsapp-assistant.json` | WhatsApp Trigger (inbound messages) | AI Agent (Groq) lists, books, reschedules and cancels the sender's own reservations through HTTP tools and replies on WhatsApp |
 | `reminders.json` | every 5 min | `POST /reminders/claim` (limit 20), sends a template per item, then `POST /reminders/{id}/sent` |
 | `notifier.json` | every 1 min | `POST /outbox/claim` (limit 20), routes on `kind`, sends a template, then `POST /outbox/{id}/sent` |
 | `expire-holds.json` | every 2 min | `POST /internal/expire-holds` |
@@ -31,7 +31,8 @@ booking API (`X-API-Key` header). Four workflows live in `workflows/`:
 
 ## Environment variables
 
-Set on the n8n container (the compose file already sets `BOOKING_API_URL`):
+Set on the n8n container (the compose file already sets `BOOKING_API_URL`, `N8N_BLOCK_ENV_ACCESS_IN_NODE`,
+`EXECUTIONS_DATA_SAVE_ON_SUCCESS` and passes `WHATSAPP_PHONE_NUMBER_ID` from your `.env`):
 
 | Variable | Example | Purpose |
 |----------|---------|---------|
@@ -42,8 +43,9 @@ Set on the n8n container (the compose file already sets `BOOKING_API_URL`):
 Two values are fixed in the assistant's HTTP tools because the tool nodes do not accept expression
 placeholders in the URL: the base URL `http://api:8000` and the resource id `1` (the seeded demo
 resource). To point at another API or resource, search and replace those strings in the six tool
-nodes (`check_availability`, `book_appointment`, `get_reservation`, `reschedule_appointment`,
-`cancel_appointment`, `get_new_payment_link`) and in the `book_appointment` body. The service ids
+nodes (`check_availability`, `book_appointment`, `list_my_reservations`, `get_reservation`,
+`reschedule_appointment`, `cancel_appointment`, `get_new_payment_link`) and in the `resource_id` body
+parameter of `book_appointment`. The service ids
 (1 = initial consultation, 2 = follow-up) are listed in the system prompt of the `Reservation Assistant` node;
 edit them there if the catalog differs.
 
@@ -73,7 +75,8 @@ reformat the text).
 3. The text, the sender phone and the profile name go to the AI Agent (Groq). The agent reads the
    conversation window kept in memory under the sender's phone.
 4. The agent calls the HTTP tools: `check_availability`, then `book_appointment`, which returns the MercadoPago
-   `payment_link`. The phone sent to the API always comes from the WhatsApp sender, never from the model.
+   `payment_link`. To see, move, cancel or re-link a booking it first calls `list_my_reservations`.
+   The phone sent to the API always comes from the WhatsApp sender (the trigger), never from the model.
 5. The agent confirms date and time in Mendoza time, sends the payment link and answers on WhatsApp through
    the `Send Reply` node. If the agent fails, `Send Handoff Notice` tells the customer that a person will follow up.
 6. When MercadoPago confirms the payment, the API queues an outbox message. `notifier.json` claims it each
@@ -97,5 +100,25 @@ Also keep n8n execution data from storing message text: set `EXECUTIONS_DATA_SAV
 consider `EXECUTIONS_DATA_SAVE_ON_ERROR=none`) on the n8n container, because execution logs contain the
 inputs and outputs of every node.
 
-Consequence of the ephemeral design: after a restart the agent forgets the `reservation_id` of earlier
-bookings and hands the customer to a person for reschedules and cancellations. The API has no lookup by phone.
+After a restart the agent forgets earlier turns, but it does not lose the customer's bookings: it calls
+`list_my_reservations` (`GET /customers/{phone}/reservations`) and finds them again by the sender's phone.
+
+## Assistant tools and ownership
+
+| Tool | API call |
+|------|----------|
+| `check_availability` | `GET /availability` |
+| `book_appointment` | `POST /reservations` (body built from structured fields, see below) |
+| `list_my_reservations` | `GET /customers/{phone}/reservations` |
+| `get_reservation` | `GET /customers/{phone}/reservations/{id}` |
+| `reschedule_appointment` | `POST /customers/{phone}/reservations/{id}/reschedule` |
+| `cancel_appointment` | `POST /customers/{phone}/reservations/{id}/cancel` |
+| `get_new_payment_link` | `POST /customers/{phone}/reservations/{id}/payment-link` |
+
+- `{phone}` is filled by an n8n expression from the WhatsApp trigger (`Extract Message`), not by the model. The
+  API answers 404 for a reservation that belongs to another phone, the same as for a missing one, so a leaked
+  or injected id is useless. The model only supplies the reservation id, which must come from `list_my_reservations`.
+- `book_appointment` sends `phone`, `name`, `resource_id`, `service_id` and `starts_at` as separate body
+  parameters, so n8n JSON-encodes each value; a name with quotes cannot add or override fields. The API also rejects
+  unknown fields and non-integer ids.
+- The plain `/reservations/{id}...` routes stay available for operators and are not wired to any assistant tool.

@@ -54,6 +54,30 @@ def fetch(conn: Connection, settings: Settings, reservation_id: UUID) -> dict:
     return view(settings, found)
 
 
+def require_owner(conn: Connection, phone: str, reservation_id: UUID) -> None:
+    """404 unless the reservation belongs to this phone; identical to a missing reservation."""
+    owned = conn.execute(
+        """select 1 from reservations r join customers c on c.id = r.customer_id
+           where r.id = %s and c.phone_e164 = %s""",
+        (reservation_id, phone),
+    ).fetchone()
+    if owned is None:
+        raise _error(404, "reservation_not_found")
+
+
+def list_active(conn: Connection, settings: Settings, phone: str, now: datetime) -> list[dict]:
+    """A customer's live future reservations: confirmed, or pending with an unexpired hold."""
+    found = conn.execute(
+        VIEW_SQL
+        + """ where c.phone_e164 = %s and r.starts_at > %s
+                and (r.status = 'confirmed'
+                     or (r.status = 'pending_payment' and r.hold_expires_at > %s))
+              order by r.starts_at""",
+        (phone, now, now),
+    ).fetchall()
+    return [view(settings, r) for r in found]
+
+
 def _require_resource(conn: Connection, resource_id: int) -> None:
     found = conn.execute(
         "select 1 from resources where id = %s and active", (resource_id,)

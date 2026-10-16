@@ -432,7 +432,7 @@ def test_unexpected_free_text_never_reaches_storage(client, db):
             "service": secret,
         },
     )
-    assert response.status_code == 201
+    assert response.status_code == 422  # unknown fields are refused, not silently dropped
     dump = " ".join(
         r["j"]
         for table in ("customers", "reservations", "resources", "services")

@@ -13,13 +13,17 @@ def normalize_phone(raw: str) -> str:
     text = raw.strip()
     if not _ALLOWED.fullmatch(text):
         raise ValueError("invalid phone")
+    if "+" in text[1:]:
+        raise ValueError("invalid phone")  # "+" only means "international" as the first character
     digits = re.sub(r"[^0-9]", "", text)
 
     if digits.startswith("54") and len(digits) in (12, 13):
         national = digits[2:]
         if national.startswith("9") and len(national) == 11:
             national = national[1:]
-        elif len(national) != 10:
+        elif len(national) != 10 or national.startswith("9"):
+            # A 10-digit national part starting with 9 is "54 9" one digit short: area codes never
+            # start with 9, so it must not be read as a mobile number.
             raise ValueError("invalid phone")
     else:
         if "+" in text:

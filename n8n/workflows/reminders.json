@@ -1,0 +1,220 @@
+{
+  "name": "Booking - Send Reminders",
+  "nodes": [
+    {
+      "id": "8cd60895-c88f-5822-a75c-0b63f71fc640",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2c5037f1-2a66-5307-8ac1-dc9c73786415",
+      "name": "Claim Reminders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BOOKING_API_URL }}/reminders/claim",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"limit\": 20 }"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "Booking API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "61c448dd-0db4-5802-920d-bc6ee6b8947b",
+      "name": "Split Items",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "fieldToSplitOut": "items",
+        "options": {}
+      }
+    },
+    {
+      "id": "31c465f7-5127-5016-b4b8-3833aa763cc3",
+      "name": "Send Reminder Template",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $('Split Items').item.json.phone.replace('+', '') }}",
+        "template": "booking_reminder_24h|es_AR",
+        "components": {
+          "component": [
+            {
+              "type": "body",
+              "bodyParameters": {
+                "parameter": [
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.name }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.service }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ (() => { const s = $('Split Items').item.json.starts_at; return s.slice(8,10) + '/' + s.slice(5,7) + '/' + s.slice(0,4); })() }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.starts_at.slice(11,16) }}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "whatsAppApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "WhatsApp Cloud API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "90d982c0-206d-5c3b-b96b-359416d90ba4",
+      "name": "Ack Reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BOOKING_API_URL }}/reminders/{{ $('Split Items').item.json.reservation_id }}/sent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"claim_token\": \"{{ $('Split Items').item.json.claim_token }}\" }"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "Booking API Key"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "43b54e4a-3f82-5e12-bd2d-95ee308bc227",
+      "name": "Skip Ack After Failed Send",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim Reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Reminders": {
+      "main": [
+        [
+          {
+            "node": "Split Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Items": {
+      "main": [
+        [
+          {
+            "node": "Send Reminder Template",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reminder Template": {
+      "main": [
+        [
+          {
+            "node": "Ack Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Ack After Failed Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Argentina/Mendoza"
+  }
+}

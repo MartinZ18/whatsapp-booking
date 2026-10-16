@@ -1,0 +1,553 @@
+{
+  "name": "Booking - Notify Outbox",
+  "nodes": [
+    {
+      "id": "1c33a4f7-13ec-5e81-9ff0-7bc876f56fb4",
+      "name": "Every Minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "90953cd4-b8af-5fef-be74-788c4a948700",
+      "name": "Claim Outbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BOOKING_API_URL }}/outbox/claim",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"limit\": 20 }"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "Booking API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "61c448dd-0db4-5802-920d-bc6ee6b8947b",
+      "name": "Split Items",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "fieldToSplitOut": "items",
+        "options": {}
+      }
+    },
+    {
+      "id": "e4032451-3038-530c-8034-63f96e6ecb79",
+      "name": "Route By Kind",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "d28e7268-62fe-57ea-af3c-76c274fcfaa8",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "payment_confirmed",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "payment_confirmed"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "9539f2ce-4547-5bb3-9631-5c0c413af117",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "payment_orphaned",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "payment_orphaned"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "78f2a94a-250f-5a16-b107-af40569287b6",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "payment_mismatch",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "payment_mismatch"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "e10e6a71-2438-597a-a470-29000639b67b",
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "refunded",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "refunded"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b36d36ef-097c-5ff6-90f8-7da6982f2a7d",
+      "name": "Send Payment Confirmed Template",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1.1,
+      "position": [
+        980,
+        0
+      ],
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $('Split Items').item.json.payload.phone.replace('+', '') }}",
+        "template": "booking_confirmed|es_AR",
+        "components": {
+          "component": [
+            {
+              "type": "body",
+              "bodyParameters": {
+                "parameter": [
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.name }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ (() => { const s = $('Split Items').item.json.payload.starts_at; return s.slice(8,10) + '/' + s.slice(5,7) + '/' + s.slice(0,4); })() }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.starts_at.slice(11,16) }}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "whatsAppApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "WhatsApp Cloud API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "11fc4f20-e89c-5fcd-bff5-5dace5c0ad82",
+      "name": "Send Payment Orphaned Template",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1.1,
+      "position": [
+        980,
+        160
+      ],
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $('Split Items').item.json.payload.phone.replace('+', '') }}",
+        "template": "booking_payment_orphaned|es_AR",
+        "components": {
+          "component": [
+            {
+              "type": "body",
+              "bodyParameters": {
+                "parameter": [
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.name }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ (() => { const s = $('Split Items').item.json.payload.starts_at; return s.slice(8,10) + '/' + s.slice(5,7) + '/' + s.slice(0,4); })() }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.starts_at.slice(11,16) }}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "whatsAppApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "WhatsApp Cloud API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "7ffcc018-720b-5562-a874-766c7edb2a1a",
+      "name": "Send Payment Mismatch Template",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1.1,
+      "position": [
+        980,
+        320
+      ],
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $('Split Items').item.json.payload.phone.replace('+', '') }}",
+        "template": "booking_payment_mismatch|es_AR",
+        "components": {
+          "component": [
+            {
+              "type": "body",
+              "bodyParameters": {
+                "parameter": [
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.name }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ (() => { const s = $('Split Items').item.json.payload.starts_at; return s.slice(8,10) + '/' + s.slice(5,7) + '/' + s.slice(0,4); })() }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.starts_at.slice(11,16) }}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "whatsAppApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "WhatsApp Cloud API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "f5865acb-6621-52bf-be01-b0c068fe494f",
+      "name": "Send Refunded Template",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1.1,
+      "position": [
+        980,
+        480
+      ],
+      "parameters": {
+        "operation": "sendTemplate",
+        "phoneNumberId": "={{ $env.WHATSAPP_PHONE_NUMBER_ID }}",
+        "recipientPhoneNumber": "={{ $('Split Items').item.json.payload.phone.replace('+', '') }}",
+        "template": "booking_refunded|es_AR",
+        "components": {
+          "component": [
+            {
+              "type": "body",
+              "bodyParameters": {
+                "parameter": [
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.name }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ (() => { const s = $('Split Items').item.json.payload.starts_at; return s.slice(8,10) + '/' + s.slice(5,7) + '/' + s.slice(0,4); })() }}"
+                  },
+                  {
+                    "type": "text",
+                    "text": "={{ $('Split Items').item.json.payload.starts_at.slice(11,16) }}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "whatsAppApi": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "WhatsApp Cloud API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "fd031278-9bc6-567c-bfb7-9cff9a7fa653",
+      "name": "Ack Outbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1440,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BOOKING_API_URL }}/outbox/{{ $('Split Items').item.json.id }}/sent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"claim_token\": \"{{ $('Split Items').item.json.claim_token }}\" }"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_AFTER_IMPORT",
+          "name": "Booking API Key"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "43b54e4a-3f82-5e12-bd2d-95ee308bc227",
+      "name": "Skip Ack After Failed Send",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        480
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Every Minute": {
+      "main": [
+        [
+          {
+            "node": "Claim Outbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Outbox": {
+      "main": [
+        [
+          {
+            "node": "Split Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Items": {
+      "main": [
+        [
+          {
+            "node": "Route By Kind",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route By Kind": {
+      "main": [
+        [
+          {
+            "node": "Send Payment Confirmed Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Payment Orphaned Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Payment Mismatch Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Refunded Template",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Payment Confirmed Template": {
+      "main": [
+        [
+          {
+            "node": "Ack Outbox",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Ack After Failed Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Payment Orphaned Template": {
+      "main": [
+        [
+          {
+            "node": "Ack Outbox",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Ack After Failed Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Payment Mismatch Template": {
+      "main": [
+        [
+          {
+            "node": "Ack Outbox",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Ack After Failed Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Refunded Template": {
+      "main": [
+        [
+          {
+            "node": "Ack Outbox",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Ack After Failed Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Argentina/Mendoza"
+  }
+}

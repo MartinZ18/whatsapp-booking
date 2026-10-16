@@ -93,8 +93,8 @@ Read by `app/settings.py`; `docker-compose.yml` forwards the ones marked "compos
 | `REMINDER_LEASE_MINUTES` | no | `10` | Lease on a claimed reminder |
 | `OUTBOX_LEASE_MINUTES` | no | `5` | Lease on a claimed outbox message |
 | `DEPOSIT_AMOUNT`, `DEPOSIT_CURRENCY` | no | `5000`, `ARS` | Deposit charged per reservation (compose) |
-| `MP_ACCESS_TOKEN` | yes | empty | MercadoPago access token (compose) |
-| `MP_WEBHOOK_SECRET` | yes | empty | Webhook signature secret; without it unsigned webhooks are accepted, outside prod only (compose) |
+| `MP_ACCESS_TOKEN` | yes, except `APP_ENV=test` | empty | MercadoPago access token; startup fails if blank or space-padded (any placeholder works for a local demo) |
+| `MP_WEBHOOK_SECRET` | yes, except `APP_ENV=test` | empty | Webhook signature secret; signatures are always enforced and startup fails if it is blank or space-padded |
 | `MP_API_BASE` | no | `https://api.mercadopago.com` | MercadoPago API base URL (compose) |
 | `MP_TIMEOUT_SECONDS` | no | `5` | Seconds to wait for MercadoPago before answering 503 |
 | `PUBLIC_BASE_URL` | yes, set explicitly | `http://localhost:8000` | Public API URL used as the MercadoPago `notification_url` (compose) |

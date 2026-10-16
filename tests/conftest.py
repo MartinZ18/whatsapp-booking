@@ -2,6 +2,7 @@
 
 import platform
 import socket
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -22,6 +23,9 @@ ASSISTANT_API_KEY = "test-assistant-key"
 WEBHOOK_SECRET = "whsec-test"
 PUBLIC_BASE_URL = "http://public.test"
 POSTGRES_IMAGE = "postgres:16"
+
+# Every failure mode of odd/tasks/booking-core.md. A mode with no test shows up as NOT COVERED.
+FAILURE_MODES = [f"F{n}" for n in range(1, 24)]
 
 _results: list[dict] = []
 _env: dict = {}
@@ -202,6 +206,32 @@ def pytest_runtest_logreport(report):
         )
 
 
+def _git_commit(root) -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=root, capture_output=True, text=True, timeout=10, check=True,
+        )
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _coverage_rows() -> list[str]:
+    rows = []
+    for mode in FAILURE_MODES:
+        outcomes = [r["outcome"] for r in _results if mode in r["covers"].split(",")]
+        passed = outcomes.count("passed")
+        if not outcomes:
+            status = "NOT COVERED"
+        elif passed < len(outcomes):
+            status = "FAILING"
+        else:
+            status = "covered"
+        rows.append(f"| {mode} | {len(outcomes)} | {passed} | {status} |")
+    return rows
+
+
 def pytest_sessionfinish(session):
     if not _results:
         return
@@ -210,9 +240,18 @@ def pytest_sessionfinish(session):
         "# E2E report",
         "",
         f"- Run date: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        f"- Commit: {_git_commit(session.config.rootpath)}",
         f"- Python: {platform.python_version()}",
         f"- Postgres: {_env.get('postgres', 'unknown')}",
         f"- Result: {passed}/{len(_results)} passed",
+        "",
+        "## Failure-mode coverage",
+        "",
+        "| Failure mode | Tests | Passed | Status |",
+        "|--------------|-------|--------|--------|",
+        *_coverage_rows(),
+        "",
+        "## Tests",
         "",
         "| Test | Failure modes | Result | Seconds |",
         "|------|---------------|--------|---------|",

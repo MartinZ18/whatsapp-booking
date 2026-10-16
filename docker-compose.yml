@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: booking
+      POSTGRES_DB: booking
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://booking:booking@postgres:5432/booking
+      API_KEY: ${API_KEY:-change-me}
+      APP_ENV: ${APP_ENV:-dev}
+      BUSINESS_TZ: ${BUSINESS_TZ:-America/Argentina/Mendoza}
+      SLOT_MINUTES: ${SLOT_MINUTES:-30}
+      OPENING_TIME: ${OPENING_TIME:-09:00}
+      CLOSING_TIME: ${CLOSING_TIME:-18:00}
+      WORKDAYS: ${WORKDAYS:-mon,tue,wed,thu,fri}
+      HOLD_MINUTES: ${HOLD_MINUTES:-15}
+      DEPOSIT_AMOUNT: ${DEPOSIT_AMOUNT:-5000}
+      DEPOSIT_CURRENCY: ${DEPOSIT_CURRENCY:-ARS}
+      MP_ACCESS_TOKEN: ${MP_ACCESS_TOKEN:-}
+      MP_WEBHOOK_SECRET: ${MP_WEBHOOK_SECRET:-}
+      MP_API_BASE: ${MP_API_BASE:-https://api.mercadopago.com}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.18.7
+    environment:
+      GENERIC_TIMEZONE: America/Argentina/Mendoza
+      TZ: America/Argentina/Mendoza
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
+      BOOKING_API_URL: http://api:8000
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  n8n_data:

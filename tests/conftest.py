@@ -1,0 +1,152 @@
+"""E2E harness: real Postgres (Testcontainers) + the real app served by uvicorn."""
+
+import platform
+import socket
+import threading
+import time
+from datetime import datetime, timezone
+
+import httpx
+import psycopg
+import pytest
+import uvicorn
+from testcontainers.community.postgres import PostgresContainer
+
+from app.main import create_app
+from app.settings import Settings
+
+API_KEY = "test-key"
+POSTGRES_IMAGE = "postgres:16"
+
+_results: list[dict] = []
+_env: dict = {}
+
+
+# --- servers -----------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class LiveServer:
+    """Runs the app under uvicorn in a thread, on a free port."""
+
+    def __init__(self, settings: Settings):
+        self.port = _free_port()
+        config = uvicorn.Config(
+            create_app(settings), host="127.0.0.1", port=self.port, log_level="warning"
+        )
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._server.run, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> "LiveServer":
+        self._thread.start()
+        deadline = time.monotonic() + 30
+        while not self._server.started:
+            if not self._thread.is_alive() or time.monotonic() > deadline:
+                raise RuntimeError("test server did not start")
+            time.sleep(0.05)
+        return self
+
+    def stop(self) -> None:
+        self._server.should_exit = True
+        self._thread.join(timeout=10)
+
+
+def _database_url(container: PostgresContainer) -> str:
+    return container.get_connection_url()
+
+
+@pytest.fixture(scope="session")
+def postgres():
+    with PostgresContainer(POSTGRES_IMAGE, driver=None) as container:
+        url = _database_url(container)
+        with psycopg.connect(url) as conn:
+            _env["postgres"] = conn.execute("show server_version").fetchone()[0]
+        yield container
+
+
+@pytest.fixture(scope="session")
+def database_url(postgres) -> str:
+    return _database_url(postgres)
+
+
+@pytest.fixture(scope="session")
+def settings(database_url) -> Settings:
+    return Settings(database_url=database_url, api_key=API_KEY, app_env="test")
+
+
+@pytest.fixture(scope="session")
+def server(settings):
+    live = LiveServer(settings).start()
+    yield live
+    live.stop()
+
+
+@pytest.fixture
+def client(server):
+    with httpx.Client(
+        base_url=server.url, headers={"X-API-Key": API_KEY}, timeout=15
+    ) as http:
+        yield http
+
+
+@pytest.fixture
+def anonymous(server):
+    with httpx.Client(base_url=server.url, timeout=15) as http:
+        yield http
+
+
+# --- reproducible report -----------------------------------------------------
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        ids = [i for m in item.iter_markers("covers") for i in m.args]
+        if ids:
+            item.user_properties.append(("covers", ",".join(ids)))
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or (report.when == "setup" and report.outcome != "passed"):
+        covers = dict(report.user_properties).get("covers", "")
+        _results.append(
+            {
+                "name": report.nodeid,
+                "covers": covers,
+                "outcome": report.outcome,
+                "duration": report.duration,
+            }
+        )
+
+
+def pytest_sessionfinish(session):
+    if not _results:
+        return
+    passed = sum(r["outcome"] == "passed" for r in _results)
+    lines = [
+        "# E2E report",
+        "",
+        f"- Run date: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        f"- Python: {platform.python_version()}",
+        f"- Postgres: {_env.get('postgres', 'unknown')}",
+        f"- Result: {passed}/{len(_results)} passed",
+        "",
+        "| Test | Failure modes | Result | Seconds |",
+        "|------|---------------|--------|---------|",
+    ]
+    for r in _results:
+        lines.append(
+            f"| `{r['name']}` | {r['covers'].replace(',', ', ') or '-'} "
+            f"| {r['outcome'].upper()} | {r['duration']:.2f} |"
+        )
+    path = session.config.rootpath / "reports" / "e2e-report.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -7,17 +7,19 @@ from fastapi import HTTPException
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
 
-from app.mercadopago import MercadoPago, ProviderError
+from app.mercadopago import REFUND_STATUSES, MercadoPago, ProviderError
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
 
 SLOT_INDEX = "reservations_one_live_per_slot"
 LIVE = ("pending_payment", "confirmed")
 
+# `refund_due` is never stored on the reservation: it is true while any of its payments is owed back.
 VIEW_SQL = """
     select r.id, r.status, c.phone_e164 as phone, c.name, r.resource_id, r.service_id,
-           r.starts_at, r.ends_at, r.hold_expires_at, r.refund_due, r.reminder_due_at,
-           r.payment_link
+           r.starts_at, r.ends_at, r.hold_expires_at, r.reminder_due_at, r.payment_link,
+           exists (select 1 from payments p
+                    where p.reservation_id = r.id and p.refund_due) as refund_due
     from reservations r join customers c on c.id = r.customer_id
 """
 
@@ -274,18 +276,26 @@ def reschedule(
 def cancel(conn: Connection, settings: Settings, now: datetime, reservation_id: UUID) -> dict:
     with conn.transaction():
         current = conn.execute(
-            "select status from reservations where id = %s for update", (reservation_id,)
+            "select status, confirming_payment_id from reservations where id = %s for update",
+            (reservation_id,),
         ).fetchone()
         if current is None:
             raise _error(404, "reservation_not_found")
         if current["status"] in LIVE:
             conn.execute(
                 """update reservations set status = 'cancelled', updated_at = %s,
-                       refund_due = (status = 'confirmed'), reminder_due_at = null,
+                       reminder_due_at = null,
                        reminder_claimed_at = null, reminder_claim_token = null
                    where id = %s""",
                 (now, reservation_id),
             )
+            if current["status"] == "confirmed":
+                # The deposit that confirmed the booking is now owed back (no automatic refund in v1).
+                conn.execute(
+                    """update payments set refund_due = true, updated_at = now()
+                       where reservation_id = %s and mp_payment_id = %s and status <> all(%s)""",
+                    (reservation_id, current["confirming_payment_id"], list(REFUND_STATUSES)),
+                )
         elif current["status"] != "cancelled":
             raise _error(409, "invalid_state")
     return fetch(conn, settings, reservation_id)

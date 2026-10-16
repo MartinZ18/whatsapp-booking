@@ -10,11 +10,10 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from app import reservations
+from app.mercadopago import REFUND_STATUSES
 from app.settings import Settings
 
 log = logging.getLogger("app.payments")
-
-REFUND_STATUSES = ("refunded", "charged_back")
 
 
 def _queue(
@@ -46,12 +45,70 @@ def _hold_for_refund(
     _queue(conn, settings, reservation_id, kind, payment)
 
 
-def _flag(conn: Connection, now: datetime, reservation_id: UUID, status: str, refund: bool) -> None:
+def _flag(conn: Connection, now: datetime, reservation_id: UUID, status: str) -> None:
+    """Move the reservation to a terminal-ish status. What is owed back lives on the payments."""
     conn.execute(
-        """update reservations set status = %s, refund_due = refund_due or %s,
-               reminder_due_at = null, updated_at = %s where id = %s""",
-        (status, refund, now, reservation_id),
+        """update reservations set status = %s, reminder_due_at = null, updated_at = %s
+           where id = %s""",
+        (status, now, reservation_id),
     )
+
+
+def _parse_updated(value) -> datetime | None:
+    """MercadoPago's `date_last_updated`, or None when absent or unreadable."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _is_stale(previous: dict, status: str, updated: datetime | None) -> bool:
+    """A snapshot older than what is stored must never overwrite it (fetches are not ordered)."""
+    if previous["status"] in REFUND_STATUSES and status not in REFUND_STATUSES:
+        return True  # money that went back never becomes 'approved' again
+    return (
+        updated is not None
+        and previous["mp_updated_at"] is not None
+        and updated < previous["mp_updated_at"]
+    )
+
+
+def _record_unknown_reference(
+    conn: Connection, reference: UUID, payment: dict, updated: datetime | None
+) -> str:
+    """Money that names no reservation of ours: keep it visible as owed (S-1). Own transaction."""
+    mp_id, status = str(payment["id"]), payment["status"]
+    amount, currency = Decimal(str(payment["transaction_amount"])), payment["currency_id"]
+    with conn.transaction():
+        conn.execute(
+            """insert into payments (reservation_id, external_reference, mp_payment_id, status,
+                                     amount, currency, mp_updated_at)
+               values (null, %s, %s, %s, %s, %s, %s) on conflict (mp_payment_id) do nothing""",
+            (str(reference), mp_id, status, amount, currency, updated),
+        )
+        previous = conn.execute(
+            "select id, status, mp_updated_at, refund_due from payments "
+            "where mp_payment_id = %s for update",
+            (mp_id,),
+        ).fetchone()
+        if _is_stale(previous, status, updated):
+            return "stale"
+        if status == "approved":
+            owed = True
+        elif status in REFUND_STATUSES:
+            owed = False
+        else:
+            owed = previous["refund_due"]
+        conn.execute(
+            """update payments set status = %s, amount = %s, currency = %s, refund_due = %s,
+                   mp_updated_at = coalesce(%s, mp_updated_at), updated_at = now() where id = %s""",
+            (status, amount, currency, owed, updated, previous["id"]),
+        )
+    log.warning("payment %s references unknown reservation %s", mp_id, reference)
+    return "refund_due" if owed else "unknown_reference"
 
 
 def _try_confirm(conn: Connection, now: datetime, res: dict, mp_payment_id: str) -> bool:
@@ -91,23 +148,31 @@ def apply(conn: Connection, settings: Settings, now: datetime, payment: dict) ->
     status = payment["status"]
     amount = Decimal(str(payment["transaction_amount"]))
     currency = payment["currency_id"]
+    updated = _parse_updated(payment.get("date_last_updated"))
 
     with conn.transaction():
         res = conn.execute(
             "select * from reservations where id = %s for update", (reservation_id,)
         ).fetchone()
         if res is None:
-            log.warning("payment %s references unknown reservation %s", payment["id"], reservation_id)
-            return "unknown_reference"
+            return _record_unknown_reference(conn, reservation_id, payment, updated)
         mp_id = str(payment["id"])
+        previous = conn.execute(
+            "select status, mp_updated_at from payments where mp_payment_id = %s", (mp_id,)
+        ).fetchone()
+        if previous is not None and _is_stale(previous, status, updated):
+            log.info("payment %s: ignoring a stale %s snapshot", mp_id, status)
+            return "stale"
         row = conn.execute(
-            """insert into payments (reservation_id, mp_payment_id, status, amount, currency)
-               values (%s, %s, %s, %s, %s)
+            """insert into payments (reservation_id, mp_payment_id, status, amount, currency,
+                                     mp_updated_at)
+               values (%s, %s, %s, %s, %s, %s)
                on conflict (mp_payment_id) do update
                    set status = excluded.status, amount = excluded.amount,
-                       currency = excluded.currency, updated_at = now()
+                       currency = excluded.currency, updated_at = now(),
+                       mp_updated_at = coalesce(excluded.mp_updated_at, payments.mp_updated_at)
                returning id""",
-            (reservation_id, mp_id, status, amount, currency),
+            (reservation_id, mp_id, status, amount, currency, updated),
         ).fetchone()
         paid = (row["id"], mp_id)
         current = res["status"]
@@ -117,9 +182,10 @@ def apply(conn: Connection, settings: Settings, now: datetime, payment: dict) ->
             if not correct:
                 _hold_for_refund(conn, settings, reservation_id, "payment_mismatch", paid)
                 if current in ("pending_payment", "expired", "cancelled", "payment_mismatch"):
-                    _flag(conn, now, reservation_id, "payment_mismatch", refund=True)
+                    _flag(conn, now, reservation_id, "payment_mismatch")
                 return "payment_mismatch"
-            if current == "confirmed" and res["confirming_payment_id"] == mp_id:
+            if current in ("confirmed", "cancelled") and res["confirming_payment_id"] == mp_id:
+                # Redelivery. If the booking was cancelled, cancel() already marked this deposit owed.
                 return "no_change"
             if current in ("confirmed", "payment_orphaned", "refunded"):
                 _hold_for_refund(conn, settings, reservation_id, "payment_orphaned", paid)
@@ -128,18 +194,20 @@ def apply(conn: Connection, settings: Settings, now: datetime, payment: dict) ->
                 _queue(conn, settings, reservation_id, "payment_confirmed")
                 return "confirmed"
             _hold_for_refund(conn, settings, reservation_id, "payment_orphaned", paid)
-            _flag(conn, now, reservation_id, "payment_orphaned", refund=True)
+            _flag(conn, now, reservation_id, "payment_orphaned")
             return "payment_orphaned"
 
         if status in REFUND_STATUSES:
+            outcome = "recorded"
             if current == "confirmed" and res["confirming_payment_id"] == mp_id:
-                _flag(conn, now, reservation_id, "refunded", refund=False)
+                _flag(conn, now, reservation_id, "refunded")
                 _queue(conn, settings, reservation_id, "refunded")
-                return "refunded"
-            # Any other payment: its refund is done; the reservation is not affected.
+                outcome = "refunded"
+            # The money went back: this payment, and only this one, is no longer owed.
             conn.execute(
                 "update payments set refund_due = false, updated_at = now() where id = %s",
                 (paid[0],),
             )
+            return outcome
 
         return "recorded"

@@ -1,0 +1,398 @@
+"""Payments hardening E2E (T3b): refund truth, fail-closed config, webhook integrity, races.
+
+Failure modes written before any code (input -> wrong state):
+
+Single refund source of truth (I-1, I-5, I-6, I-7)
+- Cancel a confirmed reservation -> only the reservation is flagged; no payment says "owed", so the
+  operator query (payments where refund_due) misses a deposit we must return.
+- Mismatch payment, then the correct payment -> reservation is confirmed but a reservation-level flag
+  stays true although the deposit that confirmed it is fine; or, the other way round, the flag says
+  nothing about WHICH payment is owed.
+- MercadoPago reports refunded/charged_back for an orphaned/mismatch/cancelled payment -> the payment
+  flag clears but the reservation-level flag stays true forever (drift between two stored truths).
+- The refunded payment is the confirming one and the reservation is confirmed -> F22 must still
+  free the slot; a refunded duplicate must still leave the booking alone (JD-2).
+- Legacy rows flagged only at reservation level (cancelled-after-paid, confirmed + mismatch drift,
+  orphaned, flagged with no payment at all) -> the flag is lost on migration, or moved to the wrong
+  payment, or the migration cannot run twice, or silently drops an owed refund with no payment row.
+
+Fail-closed config (I-2)
+- MP_WEBHOOK_SECRET / MP_ACCESS_TOKEN empty, blank or padded with whitespace and APP_ENV=dev or prod
+  -> the app starts and accepts unsigned or wrongly signed webhooks, or calls MP with a bad token.
+- Only APP_ENV=test may start without them.
+
+Webhook id integrity (I-3)
+- No `data.id` but `?id=9002` with a signature valid over a manifest without an id -> the unsigned id
+  is the one fetched and processed.
+- A signed `data.id` that is not ASCII digits (`12/../34`, spaces, Arabic-Indic digits, huge) -> it is
+  spliced into the MercadoPago URL path and a different resource is fetched.
+- Old or far-future `ts` with a valid HMAC (captured request replayed later) -> still accepted.
+
+Lock and the hardest scenario (I-4)
+- Several DIFFERENT approved payments for one reservation processed at once, without the reservation
+  row lock -> every transaction reads `pending_payment`, all "confirm", none is flagged: money kept
+  with nothing owed. (The F3 same-payment storm cannot see this: the payments UNIQUE key serializes it.)
+- Booking race + reschedule + lapsed hold re-booked + late payment delivered several times at once
+  -> a second `payment_orphaned` message, a refund flag on the wrong payment, the third customer's
+  hold or the rescheduled reservation touched, or the orphan confirmed over a live booking.
+
+Suspects (S-1..S-3; S-4 deliberately not changed, see the T3b report)
+- S-1 approved payment whose UUID reference matches no reservation -> dropped, money invisible.
+  A foreign reference (`order-123`) must still be ignored: it is not our money.
+- S-2 redelivery of the confirming payment after the booking was cancelled -> reservation flips to
+  `payment_orphaned` and a spurious message is queued.
+- S-3 stale snapshot processed after a newer one (approved after refunded; pending after approved) ->
+  a refunded payment becomes "owed" again, or the stored status goes backwards.
+"""
+
+import shutil
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+import httpx
+import psycopg
+import pytest
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+
+from app.db import open_pool, run_migrations
+from tests.conftest import API_KEY, WEBHOOK_SECRET
+from tests.test_booking_e2e import TUE, at, book, free_slots, row, run_concurrently, travel
+from tests.test_payments_e2e import (
+    _start_app_process,
+    hold,
+    messages_for_payment,
+    notify,
+    outbox,
+    payments,
+    refund_due_payments,
+    signed,
+)
+
+pytestmark = pytest.mark.usefixtures("clean_db")
+
+SLOT = at(TUE, "10:00")
+MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+
+
+def reservation_view(client, rid):
+    response = client.get(f"/reservations/{rid}")
+    assert response.status_code == 200
+    return response.json()
+
+
+def pay(client, mp, payment_id, reservation_id, **kw):
+    mp.set_payment(payment_id, external_reference=reservation_id, **kw)
+    response = notify(client, payment_id)
+    assert response.status_code == 200, response.text
+    return response
+
+
+# --- I-5 / S-2: cancelling a confirmed reservation -------------------------------------------
+
+
+@pytest.mark.covers("F9")
+def test_cancelling_a_confirmed_reservation_flags_the_confirming_payment(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"])
+    assert refund_due_payments(db) == []
+
+    cancelled = client.post(f"/reservations/{created['id']}/cancel")
+    assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["refund_due"] is True  # derived from the payment below
+    assert refund_due_payments(db) == ["9001"]
+
+    assert client.post(f"/reservations/{created['id']}/cancel").status_code == 200  # idempotent
+    assert refund_due_payments(db) == ["9001"]
+    assert reservation_view(client, created["id"])["refund_due"] is True
+    assert outbox(db) == {"payment_confirmed": 1}
+
+
+@pytest.mark.covers("F9")
+def test_cancelling_an_unpaid_hold_or_a_mismatch_owes_nothing_extra(client, db, mp):
+    unpaid = hold(client, "2615550001")
+    assert client.post(f"/reservations/{unpaid['id']}/cancel").status_code == 200
+    assert refund_due_payments(db) == []
+    assert reservation_view(client, unpaid["id"])["refund_due"] is False
+
+
+@pytest.mark.covers("F2", "F9")
+def test_redelivering_the_confirming_payment_after_cancel_is_a_no_op(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"])
+    client.post(f"/reservations/{created['id']}/cancel")
+    before = row(db, created["id"])
+
+    for _ in range(2):
+        assert notify(client, 9001).status_code == 200
+
+    assert row(db, created["id"]) == before  # still cancelled, not payment_orphaned
+    assert outbox(db) == {"payment_confirmed": 1}  # no spurious payment_orphaned
+    assert refund_due_payments(db) == ["9001"]
+
+
+# --- I-1: a refund reported by MercadoPago clears exactly that payment --------------------------
+
+
+@pytest.mark.covers("F22")
+@pytest.mark.parametrize("final", ["refunded", "charged_back"])
+def test_refunding_the_deposit_of_a_cancelled_booking_clears_the_debt(client, db, mp, final):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"])
+    client.post(f"/reservations/{created['id']}/cancel")
+    assert reservation_view(client, created["id"])["refund_due"] is True
+
+    pay(client, mp, 9001, created["id"], status=final)
+
+    assert refund_due_payments(db) == []
+    view = reservation_view(client, created["id"])
+    assert (view["status"], view["refund_due"]) == ("cancelled", False)
+    assert outbox(db) == {"payment_confirmed": 1}
+
+
+@pytest.mark.covers("F19", "F22")
+def test_refunding_a_mismatched_payment_clears_the_debt(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"], amount=100)
+    assert reservation_view(client, created["id"])["refund_due"] is True
+
+    pay(client, mp, 9001, created["id"], amount=100, status="refunded")
+
+    assert refund_due_payments(db) == []
+    assert reservation_view(client, created["id"])["refund_due"] is False
+
+
+@pytest.mark.covers("F2", "F22")
+def test_refunding_an_orphaned_payment_clears_the_debt_and_leaves_the_new_owner_alone(
+    client, db, mp
+):
+    first = hold(client, "2615550001")
+    mp.set_payment(9001, external_reference=first["id"])
+    travel(client, advance_seconds=16 * 60)
+    second = hold(client, "2615550002")
+    assert notify(client, 9001).status_code == 200
+    assert refund_due_payments(db) == ["9001"]
+    before_second = row(db, second["id"])
+
+    pay(client, mp, 9001, first["id"], status="refunded")
+
+    assert refund_due_payments(db) == []
+    assert reservation_view(client, first["id"])["refund_due"] is False
+    assert row(db, second["id"]) == before_second
+
+
+# --- I-6: mismatch, then the correct payment ----------------------------------------------------
+
+
+@pytest.mark.covers("F19")
+def test_after_a_mismatch_only_the_mismatched_payment_is_owed(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"], amount=100)
+    pay(client, mp, 9002, created["id"])
+
+    stored = row(db, created["id"])
+    assert (stored["status"], stored["confirming_payment_id"]) == ("confirmed", "9002")
+    assert refund_due_payments(db) == ["9001"]  # never the payment that confirmed the booking
+    assert reservation_view(client, created["id"])["refund_due"] is True  # 9001 is still owed
+
+    pay(client, mp, 9001, created["id"], amount=100, status="refunded")  # operator returns it
+    assert refund_due_payments(db) == []
+    view = reservation_view(client, created["id"])
+    assert (view["status"], view["refund_due"]) == ("confirmed", False)
+    assert SLOT not in free_slots(client, TUE)
+
+
+@pytest.mark.covers("F22")
+def test_refunding_the_confirming_payment_still_frees_the_slot_with_nothing_owed(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"])
+    pay(client, mp, 9001, created["id"], status="refunded")
+
+    assert row(db, created["id"])["status"] == "refunded"
+    assert refund_due_payments(db) == []
+    assert reservation_view(client, created["id"])["refund_due"] is False
+    assert SLOT in free_slots(client, TUE)
+
+
+# --- I-7: migration 006 moves the legacy flag onto payments -----------------------------------------
+
+
+@contextmanager
+def legacy_database(database_url, tmp_path):
+    """A fresh database migrated only up to 005, as it would be in an upgrade."""
+    name = f"legacy_{uuid.uuid4().hex[:10]}"
+    admin = psycopg.connect(database_url, autocommit=True)
+    admin.execute(f'create database "{name}"')
+    old = tmp_path / "migrations_up_to_005"
+    old.mkdir()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name < "006":
+            shutil.copy(path, old / path.name)
+    pool = open_pool(make_conninfo(database_url, dbname=name))
+    try:
+        assert run_migrations(pool, old)[-1].startswith("005")
+        yield pool
+    finally:
+        pool.close()
+        admin.execute(f'drop database "{name}" with (force)')
+        admin.close()
+
+
+def _seed(conn, status, *, refund_due, confirming=None, payments_=(), n=[0]):
+    n[0] += 1
+    customer = conn.execute(
+        "insert into customers (phone_e164, name) values (%s, 'Legacy') returning id",
+        (f"+54926155510{n[0]:02d}",),
+    ).fetchone()["id"]
+    rid = conn.execute(
+        """insert into reservations (customer_id, resource_id, service_id, starts_at, ends_at,
+               status, refund_due, confirming_payment_id)
+           values (%s, 1, 1, '2027-01-12 13:00+00'::timestamptz + %s * interval '1 hour',
+                   '2027-01-12 13:30+00'::timestamptz + %s * interval '1 hour', %s, %s, %s)
+           returning id""",
+        (customer, n[0], n[0], status, refund_due, confirming),
+    ).fetchone()["id"]
+    for mp_id, pstatus, due in payments_:
+        conn.execute(
+            """insert into payments (reservation_id, mp_payment_id, status, amount, currency, refund_due)
+               values (%s, %s, %s, 5000, 'ARS', %s)""",
+            (rid, mp_id, pstatus, due),
+        )
+    return rid
+
+
+@pytest.mark.covers("F9", "F2")
+def test_migration_006_moves_the_legacy_reservation_flag_onto_payments(database_url, tmp_path):
+    with legacy_database(database_url, tmp_path) as pool:
+        with pool.connection() as conn:
+            # cancelled after payment: only the reservation was flagged (I-5)
+            _seed(conn, "cancelled", refund_due=True, confirming="c1",
+                  payments_=[("c1", "approved", False)])
+            # confirmed, correct payment c2 + mismatch m2 already flagged: the flag drifted (I-6)
+            _seed(conn, "confirmed", refund_due=True, confirming="c2",
+                  payments_=[("m2", "approved", True), ("c2", "approved", False)])
+            # cancelled, but its deposit was already refunded: nothing is owed
+            _seed(conn, "cancelled", refund_due=True, confirming="c3",
+                  payments_=[("c3", "refunded", False)])
+            # orphaned: payment already flagged by the previous release
+            _seed(conn, "payment_orphaned", refund_due=True,
+                  payments_=[("o4", "approved", True)])
+            # flagged, no confirming id, approved payment never flagged: earliest approved owes
+            _seed(conn, "payment_mismatch", refund_due=True,
+                  payments_=[("x5", "pending", False), ("a5", "approved", False),
+                             ("b5", "approved", False)])
+            # untouched: not flagged at all
+            _seed(conn, "confirmed", refund_due=False, confirming="c6",
+                  payments_=[("c6", "approved", False)])
+
+        applied = run_migrations(pool, MIGRATIONS)
+
+        assert [name[:3] for name in applied] == ["006"]
+        with pool.connection() as conn:
+            owed = [
+                r["mp_payment_id"]
+                for r in conn.execute(
+                    "select mp_payment_id from payments where refund_due order by mp_payment_id"
+                )
+            ]
+            assert owed == ["a5", "c1", "m2", "o4"]
+            columns = {
+                r["column_name"]
+                for r in conn.execute(
+                    "select column_name from information_schema.columns "
+                    "where table_name = 'reservations'"
+                )
+            }
+            assert "refund_due" not in columns  # one truth: the payments
+
+        assert run_migrations(pool, MIGRATIONS) == []  # the runner never re-applies it
+        with pool.connection() as conn:  # and the SQL itself is safe to run again
+            conn.execute((MIGRATIONS / applied[0]).read_text(encoding="utf-8"))
+            conn.rollback()
+
+
+@pytest.mark.covers("F9")
+def test_migration_006_refuses_to_drop_a_flag_that_has_no_payment_to_carry_it(
+    database_url, tmp_path
+):
+    with legacy_database(database_url, tmp_path) as pool:
+        with pool.connection() as conn:
+            _seed(conn, "cancelled", refund_due=True, confirming=None)
+
+        with pytest.raises(psycopg.Error, match="refund"):
+            run_migrations(pool, MIGRATIONS)
+
+        with pool.connection() as conn:  # nothing half-applied: the flag is still there
+            assert conn.execute(
+                "select count(*) as n from reservations where refund_due"
+            ).fetchone()["n"] == 1
+            assert conn.execute(
+                "select count(*) as n from schema_migrations where filename like '006%%'"
+            ).fetchone()["n"] == 0
+
+
+# --- S-1: money for an unknown reservation is recorded ---------------------------------------------------
+
+
+@pytest.mark.covers("F5")
+def test_approved_payment_for_an_unknown_reservation_is_recorded_as_owed(client, db, mp):
+    ghost = str(uuid.uuid4())
+    mp.set_payment(9001, external_reference=ghost)
+
+    assert notify(client, 9001).status_code == 200
+    assert notify(client, 9001).status_code == 200  # redelivery: still one row
+
+    [recorded] = payments(db)
+    assert (recorded["mp_payment_id"], recorded["reservation_id"]) == ("9001", None)
+    assert recorded["external_reference"] == ghost and recorded["refund_due"] is True
+    assert refund_due_payments(db) == ["9001"] and outbox(db) == {}
+    assert db.execute("select count(*) as n from reservations").fetchone()["n"] == 0
+
+    pay(client, mp, 9001, ghost, status="refunded")  # the operator returns it
+    assert refund_due_payments(db) == []
+    pay(client, mp, 9001, ghost)  # a stale 'approved' snapshot must not owe it again (S-3)
+    assert refund_due_payments(db) == []
+
+
+@pytest.mark.covers("F5")
+@pytest.mark.parametrize("status", ["pending", "rejected", "refunded"])
+def test_only_approved_money_for_an_unknown_reservation_is_recorded(client, db, mp, status):
+    mp.set_payment(9001, external_reference=str(uuid.uuid4()), status=status)
+    assert notify(client, 9001).status_code == 200
+    assert refund_due_payments(db) == []
+
+
+# --- S-3: stale snapshots never overwrite a newer one --------------------------------------------------------
+
+
+@pytest.mark.covers("F22")
+def test_a_stale_approved_snapshot_after_a_refund_changes_nothing(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"])
+    pay(client, mp, 9001, created["id"], status="refunded")
+    assert row(db, created["id"])["status"] == "refunded"
+    before = row(db, created["id"])
+
+    pay(client, mp, 9001, created["id"])  # MercadoPago returns an old snapshot late
+
+    assert row(db, created["id"]) == before
+    assert [p["status"] for p in payments(db)] == ["refunded"]
+    assert refund_due_payments(db) == []
+    assert outbox(db) == {"payment_confirmed": 1, "refunded": 1}
+
+
+@pytest.mark.covers("F3")
+def test_an_older_snapshot_by_date_never_overwrites_a_newer_one(client, db, mp):
+    created = hold(client)
+    pay(client, mp, 9001, created["id"], updated="2026-11-02T10:05:00.000-03:00")
+
+    pay(client, mp, 9001, created["id"], status="pending", updated="2026-11-02T10:01:00.000-03:00")
+
+    assert [p["status"] for p in payments(db)] == ["approved"]
+    assert row(db, created["id"])["status"] == "confirmed"
+
+    pay(client, mp, 9001, created["id"], status="refunded", updated="2026-11-02T10:09:00.000-03:00")
+    assert row(db, created["id"])["status"] == "refunded"

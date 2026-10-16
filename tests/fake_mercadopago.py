@@ -31,15 +31,18 @@ class FakeMercadoPago:
         self.payments: dict[str, dict] = {}
         self.preference_failure: str | None = None  # "500" | "timeout"
         self.payment_failure: str | None = None
+        self.payment_requests: list[str] = []  # every id the app asked for, in order
 
     def set_payment(self, payment_id, *, external_reference, status="approved",
-                    amount=5000, currency="ARS") -> None:
+                    amount=5000, currency="ARS", updated=None) -> None:
+        """`updated` is MercadoPago's `date_last_updated` (ISO string); omitted when None."""
         self.payments[str(payment_id)] = {
             "id": int(payment_id),
             "status": status,
             "transaction_amount": amount,
             "currency_id": currency,
             "external_reference": str(external_reference),
+            **({"date_last_updated": updated} if updated else {}),
         }
 
     def start(self) -> "FakeMercadoPago":
@@ -79,6 +82,7 @@ class FakeMercadoPago:
 
         @app.get("/v1/payments/{payment_id}")
         def get_payment(request: Request, payment_id: str):
+            self.payment_requests.append(payment_id)
             self._inject(self.payment_failure)
             if request.headers.get("authorization") != f"Bearer {self.TOKEN}":
                 raise HTTPException(status_code=401)

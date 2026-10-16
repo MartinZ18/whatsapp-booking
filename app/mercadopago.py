@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+# Payment statuses that mean the money went back to the payer.
+REFUND_STATUSES = ("refunded", "charged_back")
+
 
 class ProviderError(Exception):
     """MercadoPago did not give a usable answer (network, timeout, 4xx/5xx, bad payload)."""

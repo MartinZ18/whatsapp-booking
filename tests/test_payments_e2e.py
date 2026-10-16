@@ -153,7 +153,7 @@ def test_late_payment_after_the_slot_was_rebooked_is_orphaned_for_refund(client,
 
     orphan = row(db, first["id"])
     assert orphan["status"] == "payment_orphaned"
-    assert orphan["refund_due"] is True and orphan["reminder_due_at"] is None
+    assert refund_due_payments(db) == ["9001"] and orphan["reminder_due_at"] is None
     assert row(db, second["id"]) == before_second  # untouched, still holding the slot
     assert outbox(db) == {"payment_orphaned": 1}
     assert SLOT not in free_slots(client, TUE)
@@ -197,7 +197,7 @@ def test_payment_for_a_slot_that_already_started_is_orphaned(client, db, mp):
 
     assert notify(client, 9001).status_code == 200
     assert row(db, created["id"])["status"] == "payment_orphaned"
-    assert row(db, created["id"])["refund_due"] is True
+    assert refund_due_payments(db) == ["9001"]
 
 
 @pytest.mark.covers("F2")
@@ -207,8 +207,8 @@ def test_payment_for_a_cancelled_reservation_is_flagged_for_refund(client, db, m
     mp.set_payment(9001, external_reference=created["id"])
 
     assert notify(client, 9001).status_code == 200
-    stored = row(db, created["id"])
-    assert (stored["status"], stored["refund_due"]) == ("payment_orphaned", True)
+    assert row(db, created["id"])["status"] == "payment_orphaned"
+    assert refund_due_payments(db) == ["9001"]
 
 
 # --- F4: spoofing and signatures ---------------------------------------------------
@@ -263,12 +263,12 @@ def test_invalid_signatures_are_rejected_before_anything_is_fetched_or_changed(
 
 
 @pytest.mark.covers("F4", "F21")
-def test_dev_without_a_secret_accepts_unsigned_webhooks_but_a_secret_is_always_enforced(
+def test_only_the_test_environment_may_run_without_a_secret_and_a_secret_is_always_enforced(
     database_url, mp, client, db
 ):
     created = hold(client, slot=at(FAR, "10:00"))
     mp.set_payment(9001, external_reference=created["id"])
-    dev = LiveServer(payment_settings(database_url, mp, app_env="dev", mp_webhook_secret="")).start()
+    dev = LiveServer(payment_settings(database_url, mp, app_env="test", mp_webhook_secret="")).start()
     try:
         with httpx.Client(base_url=dev.url) as http:
             assert notify(http, 9001, headers={}).status_code == 200
@@ -286,11 +286,22 @@ def test_dev_without_a_secret_accepts_unsigned_webhooks_but_a_secret_is_always_e
 
 
 @pytest.mark.covers("F5")
-@pytest.mark.parametrize("reference", [lambda: str(uuid.uuid4()), lambda: "order-123", lambda: ""])
-def test_payment_for_an_unknown_reference_is_acknowledged_and_ignored(client, db, mp, reference):
+@pytest.mark.parametrize("reference", [lambda: "order-123", lambda: ""])
+def test_payment_with_a_foreign_reference_is_acknowledged_and_ignored(client, db, mp, reference):
     mp.set_payment(9001, external_reference=reference())
     assert notify(client, 9001).status_code == 200
-    assert payments(db) == [] and outbox(db) == {}
+    assert payments(db) == [] and outbox(db) == {}  # not our money: nothing is recorded
+
+
+@pytest.mark.covers("F5")
+def test_unknown_reservation_reference_is_acknowledged_without_touching_any_reservation(
+    client, db, mp
+):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=str(uuid.uuid4()))
+    before = row(db, created["id"])
+    assert notify(client, 9001).status_code == 200
+    assert row(db, created["id"]) == before and outbox(db) == {}
 
 
 @pytest.mark.covers("F5")

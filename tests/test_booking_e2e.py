@@ -387,25 +387,34 @@ def test_cancelling_a_paid_reservation_flags_a_refund_and_frees_the_slot(client,
     slot = at(TUE, "10:00")
     rid = book(client, "2615550001", slot).json()["id"]
     confirm(db, rid)
+    # A paid booking has the approved payment that confirmed it; the refund is owed on that payment.
+    db.execute(
+        "insert into payments (reservation_id, mp_payment_id, status, amount, currency) "
+        "values (%s, 'dep-1', 'approved', 5000, 'ARS')",
+        (rid,),
+    )
+    db.execute("update reservations set confirming_payment_id = 'dep-1' where id = %s", (rid,))
+
+    def owed():
+        return [r["mp_payment_id"] for r in db.execute("select mp_payment_id from payments where refund_due")]
 
     cancelled = client.post(f"/reservations/{rid}/cancel")
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
     assert cancelled.json()["refund_due"] is True
-    stored = row(db, rid)
-    assert stored["refund_due"] is True and stored["reminder_due_at"] is None
+    assert owed() == ["dep-1"] and row(db, rid)["reminder_due_at"] is None
     assert slot in free_slots(client, TUE)
     assert book(client, "2615550002", slot).status_code == 201
 
     again = client.post(f"/reservations/{rid}/cancel")  # idempotent
-    assert again.status_code == 200 and row(db, rid)["refund_due"] is True
+    assert again.status_code == 200 and owed() == ["dep-1"]
 
 
 @pytest.mark.covers("F9")
 def test_cancelling_an_unpaid_hold_owes_no_refund(client, db):
     rid = book(client, "2615550001", at(TUE, "10:00")).json()["id"]
     assert client.post(f"/reservations/{rid}/cancel").status_code == 200
-    assert row(db, rid)["refund_due"] is False
+    assert client.get(f"/reservations/{rid}").json()["refund_due"] is False
 
     other = book(client, "2615550002", at(TUE, "11:00")).json()["id"]
     travel(client, advance_seconds=16 * 60)

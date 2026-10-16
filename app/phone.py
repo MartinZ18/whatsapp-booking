@@ -21,9 +21,7 @@ def normalize_phone(raw: str) -> str:
         national = digits[2:]
         if national.startswith("9") and len(national) == 11:
             national = national[1:]
-        elif len(national) != 10 or national.startswith("9"):
-            # A 10-digit national part starting with 9 is "54 9" one digit short: area codes never
-            # start with 9, so it must not be read as a mobile number.
+        elif len(national) != 10:
             raise ValueError("invalid phone")
     else:
         if "+" in text:
@@ -39,6 +37,7 @@ def normalize_phone(raw: str) -> str:
         if len(national) != 10:
             raise ValueError("invalid phone")
 
-    if national[0] == "0":
+    # Area codes never start with 0 or 9: a leading 9 here is a "9" mobile prefix one digit short.
+    if national[0] in "09":
         raise ValueError("invalid phone")
     return f"+549{national}"

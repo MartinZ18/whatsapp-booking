@@ -454,6 +454,8 @@ def test_every_documented_argentine_format_is_one_identity_through_the_header(
         "54 9261555123",  # 12 digits: "54 9" plus 8, one digit short of a mobile number
         "+54 9 261 555 123",
         "54 9 11 4444 555",
+        "9261555123",  # same short "9" number without the country code
+        "0 9261555123",  # and with a trunk 0
         "54+9261555 1234",  # "+" is only an international prefix, never in the middle
         "2615551234+",
         "261+5551234",

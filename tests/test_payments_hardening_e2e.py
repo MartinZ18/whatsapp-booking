@@ -380,6 +380,107 @@ def test_dev_starts_with_both_secrets_and_only_the_test_environment_may_omit_the
     assert padded.returncode != 0  # a padded value is a mistake even in test
 
 
+# --- I-3: the signed id is the processed id -------------------------------------------------------------
+
+
+def _post_raw(http, params, headers):
+    return http.post("/webhooks/mercadopago", params=params, headers=headers)
+
+
+def sign_manifest(manifest):
+    import hashlib
+    import hmac
+
+    ts = manifest.rsplit("ts:", 1)[1].rstrip(";")
+    v1 = hmac.new(WEBHOOK_SECRET.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+    return {"x-signature": f"ts={ts},v1={v1}"}
+
+
+@pytest.mark.covers("F4")
+def test_an_unsigned_id_is_never_processed_even_with_a_valid_signature_for_something_else(
+    anonymous, client, db, mp
+):
+    created = hold(client)
+    mp.set_payment(9002, external_reference=created["id"])
+    ts = str(int(time.time() * 1000))
+    # Valid HMAC over a manifest that carries no id, then `?id=9002` asks for a payment.
+    headers = {**sign_manifest(f"request-id:r1;ts:{ts};"), "x-request-id": "r1"}
+
+    response = _post_raw(anonymous, {"id": "9002", "type": "payment"}, headers)
+
+    assert response.status_code in (200, 401)
+    assert mp.payment_requests == []
+    assert row(db, created["id"])["status"] == "pending_payment" and payments(db) == []
+
+
+@pytest.mark.covers("F4")
+def test_a_conflicting_id_parameter_cannot_redirect_the_signed_id(anonymous, client, db, mp):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    mp.set_payment(9002, external_reference=created["id"], amount=100)
+
+    response = _post_raw(
+        anonymous, {"data.id": "9001", "id": "9002", "type": "payment"}, signed(9001)
+    )
+
+    assert response.status_code == 200
+    assert mp.payment_requests == ["9001"]
+    assert [p["mp_payment_id"] for p in payments(db)] == ["9001"]
+
+
+@pytest.mark.covers("F4")
+@pytest.mark.parametrize(
+    "bad_id",
+    ["12/../34", "12 34", "9001abc", "١٢٣", "1" * 40, "9001%2f..", "-5", "9001.5"],
+    ids=["traversal", "space", "letters", "arabic-indic", "huge", "encoded-slash", "negative", "float"],
+)
+def test_a_non_digit_payment_id_is_rejected_before_any_provider_call(
+    anonymous, client, db, mp, bad_id
+):
+    created = hold(client)
+    mp.set_payment(34, external_reference=created["id"])
+    mp.set_payment(9001, external_reference=created["id"])
+
+    response = _post_raw(anonymous, {"data.id": bad_id, "type": "payment"}, signed(bad_id))
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid_payment_id"
+    assert mp.payment_requests == []
+    assert row(db, created["id"])["status"] == "pending_payment" and payments(db) == []
+
+
+@pytest.mark.covers("F4")
+@pytest.mark.parametrize(
+    "offset_seconds, expected",
+    [(-600, 401), (600, 401), (-240, 200), (240, 200)],
+    ids=["too-old", "too-far-future", "recent", "slightly-ahead"],
+)
+@pytest.mark.parametrize("unit", ["ms", "s"])
+def test_signature_timestamp_must_be_fresh(anonymous, client, db, mp, offset_seconds, expected, unit):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    moment = time.time() + offset_seconds
+    ts = str(int(moment * 1000) if unit == "ms" else int(moment))
+
+    response = notify(anonymous, 9001, headers=signed(9001, ts=ts))
+
+    assert response.status_code == expected
+    if expected == 401:
+        assert response.json()["detail"] == "invalid_signature"
+        assert mp.payment_requests == [] and payments(db) == []
+        assert row(db, created["id"])["status"] == "pending_payment"
+    else:
+        assert row(db, created["id"])["status"] == "confirmed"
+
+
+@pytest.mark.covers("F4")
+def test_a_non_numeric_timestamp_is_rejected(anonymous, client, mp):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    assert notify(anonymous, 9001, headers=signed(9001, ts="yesterday")).status_code == 401
+    assert mp.payment_requests == []
+
+
 # --- S-1: money for an unknown reservation is recorded ---------------------------------------------------
 
 

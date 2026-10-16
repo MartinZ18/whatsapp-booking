@@ -1,11 +1,12 @@
 import logging
+import time
 
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from app import payments
-from app.mercadopago import ProviderError, verify_signature
+from app.mercadopago import ProviderError, is_payment_id, verify_signature
 
 log = logging.getLogger("app.webhooks")
 router = APIRouter()
@@ -21,19 +22,24 @@ def _process(app, payment_id: str) -> str:
 async def mercadopago_webhook(request: Request):
     settings = request.app.state.settings
     query = request.query_params
-    data_id = query.get("data.id") or query.get("id")
+    # The one id the signature covers is the one that gets fetched: no `id` fallback.
+    data_id = query.get("data.id")
 
     if settings.mp_webhook_secret:
         valid = verify_signature(
             settings.mp_webhook_secret,
             request.headers.get("x-signature"),
             request.headers.get("x-request-id"),
-            query.get("data.id"),
+            data_id,
+            tolerance_seconds=settings.mp_webhook_tolerance_seconds,
+            now=time.time(),
         )
         if not valid:
             return JSONResponse({"detail": "invalid_signature"}, status_code=401)
-    else:
-        log.warning("MP_WEBHOOK_SECRET is not set: accepting an unsigned webhook (non-prod only)")
+    elif settings.app_env == "test":
+        log.warning("MP_WEBHOOK_SECRET is not set: accepting an unsigned webhook (APP_ENV=test)")
+    else:  # unreachable through Settings; kept so a bypass can never come from here
+        return JSONResponse({"detail": "webhook_secret_missing"}, status_code=503)
 
     topic = query.get("type") or query.get("topic")
     if topic is None:
@@ -44,6 +50,8 @@ async def mercadopago_webhook(request: Request):
             topic = None
     if topic != "payment" or not data_id:
         return {"status": "ignored"}
+    if not is_payment_id(data_id):
+        return JSONResponse({"detail": "invalid_payment_id"}, status_code=400)
 
     try:
         outcome = await run_in_threadpool(_process, request.app, data_id)

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     mp_api_base: str = "https://api.mercadopago.com"
     public_base_url: str = "http://localhost:8000"
     mp_timeout_seconds: float = 5.0
+    # How far the signed `ts` of a webhook may be from now (past or future) before it is rejected.
+    mp_webhook_tolerance_seconds: int = Field(default=300, gt=0)
 
     migrations_dir: Path = Path(__file__).resolve().parent.parent / "migrations"
 

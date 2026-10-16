@@ -2,14 +2,30 @@
 
 import hashlib
 import hmac
+import logging
+import time
 from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import httpx
 
+log = logging.getLogger("app.mercadopago")
+
 # Payment statuses that mean the money went back to the payer.
 REFUND_STATUSES = ("refunded", "charged_back")
+
+MAX_PAYMENT_ID_LENGTH = 20
+
+
+def is_payment_id(value: str | None) -> bool:
+    """MercadoPago payment ids are plain ASCII digits; anything else never reaches a URL path."""
+    return (
+        bool(value)
+        and len(value) <= MAX_PAYMENT_ID_LENGTH
+        and value.isascii()
+        and value.isdigit()
+    )
 
 
 class ProviderError(Exception):
@@ -74,6 +90,8 @@ class MercadoPago:
 
     def get_payment(self, payment_id: str) -> dict:
         """Fetch the authoritative payment; webhook bodies are never trusted."""
+        if not is_payment_id(payment_id):
+            raise ProviderError("refusing to fetch a payment id that is not ASCII digits")
         data = self._call("GET", f"/v1/payments/{payment_id}")
         for key in ("id", "status", "transaction_amount", "currency_id"):
             if key not in data:
@@ -81,10 +99,29 @@ class MercadoPago:
         return data
 
 
+def _ts_seconds(ts: str) -> float | None:
+    """`ts` as epoch seconds. MercadoPago sends milliseconds; seconds are accepted too."""
+    try:
+        value = int(ts)
+    except ValueError:
+        return None
+    return value / 1000 if value >= 10**11 else float(value)
+
+
 def verify_signature(
-    secret: str, signature: str | None, request_id: str | None, data_id: str | None
+    secret: str,
+    signature: str | None,
+    request_id: str | None,
+    data_id: str | None,
+    *,
+    tolerance_seconds: float | None = None,
+    now: float | None = None,
 ) -> bool:
-    """Check `x-signature` (`ts=<ts>,v1=<hmac>`) against the MercadoPago manifest."""
+    """Check `x-signature` (`ts=<ts>,v1=<hmac>`) against the MercadoPago manifest.
+
+    With `tolerance_seconds`, a `ts` further than that from `now` (past or future) is rejected,
+    so a captured request cannot be replayed later.
+    """
     if not signature:
         return False
     parts = dict(
@@ -100,4 +137,13 @@ def verify_signature(
         manifest += f"request-id:{request_id};"
     manifest += f"ts:{ts};"
     expected = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected.encode(), received.encode())
+    if not hmac.compare_digest(expected.encode(), received.encode()):
+        return False
+    if tolerance_seconds is None:
+        return True
+    moment = _ts_seconds(ts)
+    current = time.time() if now is None else now
+    if moment is None or abs(current - moment) > tolerance_seconds:
+        log.warning("webhook signature timestamp %r outside the %ss tolerance", ts, tolerance_seconds)
+        return False
+    return True

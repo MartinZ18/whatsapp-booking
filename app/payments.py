@@ -69,9 +69,10 @@ def _try_confirm(conn: Connection, now: datetime, res: dict, mp_payment_id: str)
             conn.execute(
                 """update reservations set status = 'confirmed', updated_at = %s,
                        confirming_payment_id = %s,
-                       reminder_due_at = starts_at - interval '24 hours'
+                       reminder_due_at = case when starts_at - interval '24 hours' >= %s
+                           then starts_at - interval '24 hours' end
                    where id = %s""",
-                (now, mp_payment_id, res["id"]),
+                (now, mp_payment_id, now, res["id"]),
             )
     except UniqueViolation as exc:
         if exc.diag.constraint_name != reservations.SLOT_INDEX:

@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     closing_time: time = time(18, 0)
     workdays: str = "mon,tue,wed,thu,fri"
     hold_minutes: int = 15
+    reminder_lease_minutes: int = 10
+    outbox_lease_minutes: int = 5
 
     deposit_amount: Decimal = Decimal("5000")
     deposit_currency: str = "ARS"

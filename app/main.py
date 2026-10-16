@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
+from app.delivery import router as delivery_router
 from app.mercadopago import MercadoPago
 from app.routes import router, test_router
 from app.settings import Settings
@@ -58,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(router)
     app.include_router(webhook_router)
+    app.include_router(delivery_router)
     if settings.app_env == "test":
         app.include_router(test_router)
     return app

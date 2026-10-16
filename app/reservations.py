@@ -233,10 +233,12 @@ def reschedule(
             conn.execute(
                 """update reservations set starts_at = %s, ends_at = %s, updated_at = %s,
                        reminder_due_at = case when status = 'confirmed'
+                                and %s::timestamptz - interval '24 hours' >= %s
                            then %s::timestamptz - interval '24 hours' end,
-                       reminder_claimed_at = null, reminder_sent_at = null
+                       reminder_claimed_at = null, reminder_claim_token = null,
+                       reminder_sent_at = null
                    where id = %s""",
-                (starts, ends, now, starts, reservation_id),
+                (starts, ends, now, starts, now, starts, reservation_id),
             )
     except UniqueViolation as exc:
         if exc.diag.constraint_name == SLOT_INDEX:
@@ -255,7 +257,8 @@ def cancel(conn: Connection, settings: Settings, now: datetime, reservation_id: 
         if current["status"] in LIVE:
             conn.execute(
                 """update reservations set status = 'cancelled', updated_at = %s,
-                       refund_due = (status = 'confirmed'), reminder_due_at = null
+                       refund_due = (status = 'confirmed'), reminder_due_at = null,
+                       reminder_claimed_at = null, reminder_claim_token = null
                    where id = %s""",
                 (now, reservation_id),
             )

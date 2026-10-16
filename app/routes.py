@@ -1,9 +1,10 @@
 import unicodedata
 from datetime import date
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictInt, field_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, StrictInt, field_validator
 
 from app import reservations
 from app.phone import normalize_phone
@@ -17,13 +18,23 @@ NAME_MAX = 80
 _FORBIDDEN_NAME_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
 
 
+def _ascii_digits_to_int(value: object) -> object:
+    # n8n tool bodies may deliver numeric placeholders as strings ("2"); accept only plain digits.
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return value
+
+
+Id = Annotated[StrictInt, BeforeValidator(_ascii_digits_to_int)]
+
+
 class ReservationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     phone: str
     name: str
-    resource_id: StrictInt
-    service_id: StrictInt
+    resource_id: Id
+    service_id: Id
     starts_at: AwareDatetime
 
     @field_validator("name")

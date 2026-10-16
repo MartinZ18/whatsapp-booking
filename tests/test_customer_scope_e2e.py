@@ -201,7 +201,7 @@ def test_unknown_fields_and_non_integer_ids_are_rejected(client, db):
     for extra in ({"service": 2}, {"notes": "x"}, {"x": None}):
         assert client.post("/reservations", json={**base, **extra}).status_code == 422
     for field in ("service_id", "resource_id"):
-        for value in ("1", 1.5, True, None, [1]):
+        for value in ("1x", " 1", "1.0", "١", 1.5, True, None, [1]):
             assert client.post("/reservations", json={**base, field: value}).status_code == 422
     assert client.post(
         scoped(A_FORMATS[0], f"/{uuid.uuid4()}/reschedule"),
@@ -223,3 +223,15 @@ def test_queued_messages_carry_mendoza_local_time_with_offset(client, db, mp):
         "select payload from outbox_messages where kind = 'payment_confirmed'"
     ).fetchone()["payload"]
     assert payload["starts_at"] == at(TUE, "10:00")
+
+
+@pytest.mark.covers("F23")
+def test_plain_digit_string_ids_from_n8n_still_book(client, db):
+    # n8n tool bodies can deliver numeric placeholders as strings; plain ASCII digits must book.
+    resp = client.post("/reservations", json={
+        "phone": A_FORMATS[0], "name": "Ana", "resource_id": "1", "service_id": "2",
+        "starts_at": at(TUE, "10:00"),
+    })
+    assert resp.status_code == 201
+    stored = row(db, resp.json()["id"])
+    assert stored["service_id"] == 2 and stored["resource_id"] == 1

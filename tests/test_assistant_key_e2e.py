@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from tests.conftest import ASSISTANT_API_KEY
+from tests.conftest import API_KEY, ASSISTANT_API_KEY, LiveServer, payment_settings
 from tests.test_booking_e2e import THU, TUE, WED, at, book, confirm, count, row
 from tests.test_payments_e2e import _start_app_process, hold
 
@@ -281,6 +281,41 @@ def test_missing_wrong_and_near_miss_keys_stay_401(server, anonymous):
                 assert response.status_code == 401, (key, response.text)
 
 
+@pytest.mark.covers("F18")
+@pytest.mark.parametrize("phone", [None, A, ""], ids=["no-phone", "with-phone", "blank-phone"])
+@pytest.mark.parametrize("key", [None, ""], ids=["missing-key", "empty-key"])
+def test_unset_assistant_key_never_accepts_an_empty_or_missing_key(
+    database_url, mp, client, db, key, phone
+):
+    held = hold(client, B, at(TUE, "10:00"))["id"]
+    before = snapshot(db)
+    live = LiveServer(payment_settings(database_url, mp, assistant_api_key="")).start()
+    try:
+        headers = {}
+        if key is not None:
+            headers["X-API-Key"] = key
+        if phone is not None:
+            headers["X-Customer-Phone"] = phone
+        payload = {"name": "Ana", "resource_id": 1, "service_id": 1, "starts_at": at(TUE, "11:00")}
+        with httpx.Client(base_url=live.url, headers=headers, timeout=15) as http:
+            responses = [
+                http.get("/me/reservations"),
+                http.get(f"/me/reservations/{held}"),
+                http.get("/availability", params={"resource_id": 1, "date": TUE}),
+                http.post("/reservations", json=payload),
+                http.post(f"/me/reservations/{held}/cancel"),
+            ]
+        for response in responses:
+            assert response.status_code == 401, (key, phone, response.request.url, response.text)
+            assert response.json() == {"detail": "invalid_api_key"}
+        assert snapshot(db) == before
+        # The operator key is unaffected by the unset assistant key.
+        with httpx.Client(base_url=live.url, headers={"X-API-Key": API_KEY}, timeout=15) as http:
+            assert http.get("/availability", params={"resource_id": 1, "date": TUE}).status_code == 200
+    finally:
+        live.stop()
+
+
 # --- raw paths aimed at B's data -------------------------------------------------------------
 
 
@@ -327,7 +362,6 @@ def test_dot_segments_and_encoded_paths_never_reach_operator_routes_or_b_data(se
         assert status == expected, (method, target, status, body)
         assert snapshot(db) == before, (method, target)
     assert row(db, paid)["status"] == "confirmed"
-    print("\nOBSERVED", {f"{m} {t}": e for m, t, e in cases})
 
 
 # --- identity header ------------------------------------------------------------------------
@@ -417,6 +451,13 @@ def test_every_documented_argentine_format_is_one_identity_through_the_header(
         "+3312345678",  # a 10-digit foreign number after "+"
         "+52 1 55 1234 5678",
         "0054 9 261 555 1234",
+        "54 9261555123",  # 12 digits: "54 9" plus 8, one digit short of a mobile number
+        "+54 9 261 555 123",
+        "54 9 11 4444 555",
+        "54+9261555 1234",  # "+" is only an international prefix, never in the middle
+        "2615551234+",
+        "261+5551234",
+        "+54 +9 261 555 1234",
         "261 15 555 1234 ",  # 12 digits with a "15" but no trunk 0
         "261 5551234",  # non-breaking space
     ],

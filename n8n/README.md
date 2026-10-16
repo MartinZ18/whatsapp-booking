@@ -50,6 +50,11 @@ WHO the customer is, nor to reach an operator route.
   (`..`, `%2e%2e`) that the model puts into `{reservation_id}` can therefore only land on a route in this list.
 - **Ownership.** `/me/reservations/{id}...` answers 404 for a reservation of another phone, byte for byte the
   same as for a missing one.
+- **The model still writes the `{reservation_id}` path segment.** The `/me/reservations/...` tools put the
+  model's value into the URL path; n8n does not validate or encode it, so characters such as `?`, `#`, `/` or
+  `..` can reach the API. That is bounded on the server, not prevented in n8n: the method and route
+  allow-list above (anything that does not decode to one of those routes is `403`), the UUID check on the id,
+  and the ownership check (a foreign or missing reservation is the same `404`).
 - **Operator key.** Keeps full access, ignores `X-Customer-Phone`, and gets `403 assistant_key_required` on
   `/me/...` (it carries no sender identity). It must never be given to the assistant workflow.
 - **Keys.** The API refuses to start in any environment when `API_KEY` is empty, blank or has leading or

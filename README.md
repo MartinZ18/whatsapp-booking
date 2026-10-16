@@ -90,13 +90,13 @@ Read by `app/settings.py`; `docker-compose.yml` forwards the ones marked "compos
 | `OPENING_TIME`, `CLOSING_TIME` | no | `09:00`, `18:00` | Business hours (compose) |
 | `WORKDAYS` | no | `mon,tue,wed,thu,fri` | Days that take bookings (compose) |
 | `HOLD_MINUTES` | no | `15` | How long a pending reservation holds its slot (compose) |
-| `REMINDER_LEASE_MINUTES` | no | `10` | Lease on a claimed reminder (not forwarded by compose) |
-| `OUTBOX_LEASE_MINUTES` | no | `5` | Lease on a claimed outbox message (not forwarded by compose) |
+| `REMINDER_LEASE_MINUTES` | no | `10` | Lease on a claimed reminder |
+| `OUTBOX_LEASE_MINUTES` | no | `5` | Lease on a claimed outbox message |
 | `DEPOSIT_AMOUNT`, `DEPOSIT_CURRENCY` | no | `5000`, `ARS` | Deposit charged per reservation (compose) |
 | `MP_ACCESS_TOKEN` | yes | empty | MercadoPago access token (compose) |
 | `MP_WEBHOOK_SECRET` | yes | empty | Webhook signature secret; without it unsigned webhooks are accepted, outside prod only (compose) |
 | `MP_API_BASE` | no | `https://api.mercadopago.com` | MercadoPago API base URL (compose) |
-| `MP_TIMEOUT_SECONDS` | no | `5` | Seconds to wait for MercadoPago before answering 503 (not forwarded by compose) |
+| `MP_TIMEOUT_SECONDS` | no | `5` | Seconds to wait for MercadoPago before answering 503 |
 | `PUBLIC_BASE_URL` | yes, set explicitly | `http://localhost:8000` | Public API URL used as the MercadoPago `notification_url` (compose) |
 | `WHATSAPP_PHONE_NUMBER_ID` | n/a (n8n) | empty | Sender number id read by the n8n workflows (compose, n8n service) |
 | `N8N_WEBHOOK_URL` | n/a (n8n) | `http://localhost:5678/` | Public URL n8n advertises for its webhooks (compose, n8n service) |

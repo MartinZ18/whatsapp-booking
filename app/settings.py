@@ -57,19 +57,27 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def require_payment_config_in_prod(self) -> "Settings":
+    def require_payment_config(self) -> "Settings":
+        """Payments fail closed: only APP_ENV=test may start without the MercadoPago secrets."""
+        problems = []
+        for name, value in (
+            ("MP_ACCESS_TOKEN", self.mp_access_token),
+            ("MP_WEBHOOK_SECRET", self.mp_webhook_secret),
+        ):
+            if value == "" and self.app_env == "test":
+                continue  # the explicit opt-out used by the test suite
+            if not value.strip():
+                problems.append(f"{name} must be set (blank values are not accepted)")
+            elif value != value.strip():
+                problems.append(f"{name} must not have leading or trailing whitespace")
         if self.app_env == "prod":
             public_url = self.public_base_url if "public_base_url" in self.model_fields_set else ""
-            required = {
-                "MP_ACCESS_TOKEN": self.mp_access_token,
-                "MP_WEBHOOK_SECRET": self.mp_webhook_secret,
-                "PUBLIC_BASE_URL": public_url,
-            }
-            missing = [name for name, value in required.items() if not value]
-            if missing:
-                raise ValueError(f"APP_ENV=prod requires {', '.join(missing)}")
+            if not public_url:
+                problems.append("APP_ENV=prod requires PUBLIC_BASE_URL")
             if not self.assistant_api_key.strip():
-                raise ValueError("APP_ENV=prod requires ASSISTANT_API_KEY")
+                problems.append("APP_ENV=prod requires ASSISTANT_API_KEY")
+        if problems:
+            raise ValueError("; ".join(problems))
         return self
 
     @property

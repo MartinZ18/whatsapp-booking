@@ -523,4 +523,5 @@ def test_production_refuses_to_start_without_a_distinct_assistant_key(extra):
 @pytest.mark.covers("F18")
 def test_production_starts_with_a_distinct_assistant_key_and_dev_without_one():
     assert _start_app_process(PROD).returncode == 0
-    assert _start_app_process({"APP_ENV": "dev"}).returncode == 0
+    dev = {"APP_ENV": "dev", "MP_ACCESS_TOKEN": "t", "MP_WEBHOOK_SECRET": "s"}  # MP secrets: always
+    assert _start_app_process(dev).returncode == 0

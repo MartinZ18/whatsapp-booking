@@ -334,6 +334,52 @@ def test_migration_006_refuses_to_drop_a_flag_that_has_no_payment_to_carry_it(
             ).fetchone()["n"] == 0
 
 
+# --- I-2: fail-closed configuration -----------------------------------------------------------------
+
+GOOD_MP = {"MP_ACCESS_TOKEN": "token", "MP_WEBHOOK_SECRET": "secret"}
+PROD_EXTRA = {"PUBLIC_BASE_URL": "https://booking.example.com", "ASSISTANT_API_KEY": "assistant-k"}
+
+
+@pytest.mark.covers("F21")
+@pytest.mark.parametrize("app_env", ["dev", "prod"])
+@pytest.mark.parametrize(
+    "broken, value",
+    [
+        ("MP_WEBHOOK_SECRET", None),
+        ("MP_WEBHOOK_SECRET", ""),
+        ("MP_WEBHOOK_SECRET", "   "),
+        ("MP_WEBHOOK_SECRET", " secret"),
+        ("MP_WEBHOOK_SECRET", "secret "),
+        ("MP_ACCESS_TOKEN", None),
+        ("MP_ACCESS_TOKEN", ""),
+        ("MP_ACCESS_TOKEN", "   "),
+        ("MP_ACCESS_TOKEN", " token"),
+        ("MP_ACCESS_TOKEN", "token\t"),
+    ],
+)
+def test_missing_blank_or_padded_mercadopago_secrets_stop_startup_outside_test(
+    app_env, broken, value
+):
+    mp_env = {k: v for k, v in GOOD_MP.items() if k != broken}
+    if value is not None:
+        mp_env[broken] = value
+    extra = PROD_EXTRA if app_env == "prod" else {}
+
+    result = _start_app_process({"APP_ENV": app_env, **mp_env, **extra})
+
+    assert result.returncode != 0
+    other = next(k for k in GOOD_MP if k != broken)
+    assert broken in result.stderr and other not in result.stderr
+
+
+@pytest.mark.covers("F21")
+def test_dev_starts_with_both_secrets_and_only_the_test_environment_may_omit_them():
+    assert _start_app_process({"APP_ENV": "dev", **GOOD_MP}).returncode == 0
+    assert _start_app_process({"APP_ENV": "test"}).returncode == 0  # the explicit opt-out
+    padded = _start_app_process({"APP_ENV": "test", "MP_WEBHOOK_SECRET": " s"})
+    assert padded.returncode != 0  # a padded value is a mistake even in test
+
+
 # --- S-1: money for an unknown reservation is recorded ---------------------------------------------------
 
 

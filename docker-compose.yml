@@ -18,6 +18,7 @@ services:
     environment:
       DATABASE_URL: postgresql://booking:booking@postgres:5432/booking
       API_KEY: ${API_KEY:-change-me}
+      ASSISTANT_API_KEY: ${ASSISTANT_API_KEY:-}
       APP_ENV: ${APP_ENV:-dev}
       BUSINESS_TZ: ${BUSINESS_TZ:-America/Argentina/Mendoza}
       SLOT_MINUTES: ${SLOT_MINUTES:-30}

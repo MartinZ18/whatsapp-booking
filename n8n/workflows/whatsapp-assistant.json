@@ -277,7 +277,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -353,7 +353,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -388,7 +388,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -439,7 +439,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -477,7 +477,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -515,7 +515,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     },
@@ -541,7 +541,7 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "REPLACE_AFTER_IMPORT",
-          "name": "Booking API Key"
+          "name": "Booking Assistant Key"
         }
       }
     }

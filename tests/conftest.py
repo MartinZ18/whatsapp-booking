@@ -18,6 +18,7 @@ from app.settings import Settings
 from tests.fake_mercadopago import FakeMercadoPago
 
 API_KEY = "test-key"
+ASSISTANT_API_KEY = "test-assistant-key"
 WEBHOOK_SECRET = "whsec-test"
 PUBLIC_BASE_URL = "http://public.test"
 POSTGRES_IMAGE = "postgres:16"
@@ -93,6 +94,7 @@ def payment_settings(database_url, mp, **overrides) -> Settings:
     values = dict(
         database_url=database_url,
         api_key=API_KEY,
+        assistant_api_key=ASSISTANT_API_KEY,
         app_env="test",
         mp_access_token=FakeMercadoPago.TOKEN,
         mp_webhook_secret=WEBHOOK_SECRET,
@@ -119,6 +121,15 @@ def server(settings):
 def client(server):
     with httpx.Client(
         base_url=server.url, headers={"X-API-Key": API_KEY}, timeout=15
+    ) as http:
+        yield http
+
+
+@pytest.fixture
+def assistant(server):
+    """A client holding only the reduced key that the WhatsApp assistant uses."""
+    with httpx.Client(
+        base_url=server.url, headers={"X-API-Key": ASSISTANT_API_KEY}, timeout=15
     ) as http:
         yield http
 

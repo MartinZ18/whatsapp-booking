@@ -590,6 +590,6 @@ def test_production_refuses_to_start_without_payment_configuration(present):
 def test_production_starts_with_complete_payment_configuration():
     result = _start_app_process({
         "APP_ENV": "prod", "MP_ACCESS_TOKEN": "t", "MP_WEBHOOK_SECRET": "s",
-        "PUBLIC_BASE_URL": "https://booking.example.com",
+        "PUBLIC_BASE_URL": "https://booking.example.com", "ASSISTANT_API_KEY": "assistant-k",
     })
     assert result.returncode == 0, result.stderr

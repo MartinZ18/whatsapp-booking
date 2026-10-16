@@ -15,6 +15,8 @@ class Settings(BaseSettings):
 
     database_url: str
     api_key: str
+    # Reduced key for the WhatsApp assistant: availability, booking and /customers/{phone}/...
+    assistant_api_key: str = ""
     app_env: Literal["dev", "test", "prod"] = "dev"
 
     business_tz: str = "America/Argentina/Mendoza"
@@ -50,6 +52,10 @@ class Settings(BaseSettings):
             missing = [name for name, value in required.items() if not value]
             if missing:
                 raise ValueError(f"APP_ENV=prod requires {', '.join(missing)}")
+            if not self.assistant_api_key.strip():
+                raise ValueError("APP_ENV=prod requires ASSISTANT_API_KEY")
+            if self.assistant_api_key == self.api_key:
+                raise ValueError("ASSISTANT_API_KEY must differ from API_KEY")
         return self
 
     @property

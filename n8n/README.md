@@ -1,7 +1,7 @@
 # n8n workflows
 
 n8n is the channel layer of the booking service. It never writes state: every action goes through the
-booking API (`X-API-Key` header). Four workflows live in `workflows/`:
+booking API (`X-API-Key` header, with one of two keys, see Credentials). Four workflows live in `workflows/`:
 
 | File | Trigger | What it does |
 |------|---------|--------------|
@@ -27,7 +27,16 @@ booking API (`X-API-Key` header). Four workflows live in `workflows/`:
 | WhatsApp Business Cloud API (`whatsAppApi`) | `WhatsApp Cloud API` | every node that sends a message |
 | WhatsApp Trigger API (`whatsAppTriggerApi`) | `WhatsApp Trigger` | the inbound trigger (needs the Meta app id and secret) |
 | Groq (`groqApi`) | `Groq` | the chat model of the assistant |
-| Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `API_KEY` | `Booking API Key` | every HTTP call to the booking API |
+| Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `API_KEY` (operator) | `Booking API Key` | the three scheduled workflows: `reminders.json`, `notifier.json`, `expire-holds.json` |
+| Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `ASSISTANT_API_KEY` | `Booking Assistant Key` | the seven HTTP tools of `whatsapp-assistant.json` |
+
+Why two keys: the assistant fills part of each tool URL with text from the model. n8n resolves dot
+segments (`..`, `%2e%2e`) when it builds the request, so an injected id like `../../../reservations/<uuid>/cancel`
+could climb out of `/customers/{phone}/...` into an operator route that has no ownership check. The assistant
+key is therefore accepted only on `GET /availability`, `POST /reservations` and `/customers/{phone}/...`;
+any other route answers `403 forbidden_for_assistant_key`, whatever the path looks like. The operator key
+keeps full access and must never be given to the assistant workflow. With `APP_ENV=prod` the API refuses to
+start unless `ASSISTANT_API_KEY` is set and differs from `API_KEY`.
 
 ## Environment variables
 
@@ -121,4 +130,4 @@ After a restart the agent forgets earlier turns, but it does not lose the custom
 - `book_appointment` sends `phone`, `name`, `resource_id`, `service_id` and `starts_at` as separate body
   parameters, so n8n JSON-encodes each value; a name with quotes cannot add or override fields. The API also rejects
   unknown fields and non-integer ids.
-- The plain `/reservations/{id}...` routes stay available for operators and are not wired to any assistant tool.
+- The plain `/reservations/{id}...` routes stay available for operators and are not wired to any assistant tool, and the assistant key cannot call them.

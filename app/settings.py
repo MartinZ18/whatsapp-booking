@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -31,8 +32,23 @@ class Settings(BaseSettings):
     mp_webhook_secret: str = ""
     mp_api_base: str = "https://api.mercadopago.com"
     public_base_url: str = "http://localhost:8000"
+    mp_timeout_seconds: float = 5.0
 
     migrations_dir: Path = Path(__file__).resolve().parent.parent / "migrations"
+
+    @model_validator(mode="after")
+    def require_payment_config_in_prod(self) -> "Settings":
+        if self.app_env == "prod":
+            public_url = self.public_base_url if "public_base_url" in self.model_fields_set else ""
+            required = {
+                "MP_ACCESS_TOKEN": self.mp_access_token,
+                "MP_WEBHOOK_SECRET": self.mp_webhook_secret,
+                "PUBLIC_BASE_URL": public_url,
+            }
+            missing = [name for name, value in required.items() if not value]
+            if missing:
+                raise ValueError(f"APP_ENV=prod requires {', '.join(missing)}")
+        return self
 
     @property
     def tz(self) -> ZoneInfo:

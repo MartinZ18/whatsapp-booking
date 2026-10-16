@@ -6,8 +6,10 @@ from fastapi.responses import JSONResponse
 
 from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
+from app.mercadopago import MercadoPago
 from app.routes import router, test_router
 from app.settings import Settings
+from app.webhooks import router as webhook_router
 
 # (method, path) pairs reachable without the API key.
 PUBLIC_ROUTES = {
@@ -28,9 +30,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             pool.close()
+            app.state.mp.close()
 
     app = FastAPI(title="WhatsApp booking API", lifespan=lifespan)
     app.state.settings = settings
+    app.state.mp = MercadoPago(
+        settings.mp_api_base, settings.mp_access_token, settings.mp_timeout_seconds
+    )
     app.state.clock = ControllableClock() if settings.app_env == "test" else Clock()
 
     @app.middleware("http")
@@ -51,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "database": "up"}
 
     app.include_router(router)
+    app.include_router(webhook_router)
     if settings.app_env == "test":
         app.include_router(test_router)
     return app

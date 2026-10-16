@@ -15,8 +15,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
-from app.settings import Settings
-from tests.conftest import API_KEY, LiveServer
+from tests.conftest import API_KEY, LiveServer, payment_settings
 
 pytestmark = pytest.mark.usefixtures("clean_db")
 
@@ -459,8 +458,8 @@ def test_seed_data_lets_the_demo_run(db):
 
 
 @pytest.mark.parametrize("env", ["dev", "prod"])
-def test_time_travel_does_not_exist_outside_the_test_environment(database_url, env):
-    settings = Settings(database_url=database_url, api_key=API_KEY, app_env=env)
+def test_time_travel_does_not_exist_outside_the_test_environment(database_url, mp, env):
+    settings = payment_settings(database_url, mp, app_env=env)
     live = LiveServer(settings).start()
     try:
         with httpx.Client(base_url=live.url, headers={"X-API-Key": API_KEY}) as http:

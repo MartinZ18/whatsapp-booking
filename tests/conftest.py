@@ -15,8 +15,11 @@ from testcontainers.community.postgres import PostgresContainer
 
 from app.main import create_app
 from app.settings import Settings
+from tests.fake_mercadopago import FakeMercadoPago
 
 API_KEY = "test-key"
+WEBHOOK_SECRET = "whsec-test"
+PUBLIC_BASE_URL = "http://public.test"
 POSTGRES_IMAGE = "postgres:16"
 
 _results: list[dict] = []
@@ -80,8 +83,29 @@ def database_url(postgres) -> str:
 
 
 @pytest.fixture(scope="session")
-def settings(database_url) -> Settings:
-    return Settings(database_url=database_url, api_key=API_KEY, app_env="test")
+def mp():
+    fake = FakeMercadoPago().start()
+    yield fake
+    fake.stop()
+
+
+def payment_settings(database_url, mp, **overrides) -> Settings:
+    values = dict(
+        database_url=database_url,
+        api_key=API_KEY,
+        app_env="test",
+        mp_access_token=FakeMercadoPago.TOKEN,
+        mp_webhook_secret=WEBHOOK_SECRET,
+        mp_api_base=mp.url,
+        public_base_url=PUBLIC_BASE_URL,
+        mp_timeout_seconds=1.5,
+    )
+    return Settings(**{**values, **overrides})
+
+
+@pytest.fixture(scope="session")
+def settings(database_url, mp) -> Settings:
+    return payment_settings(database_url, mp)
 
 
 @pytest.fixture(scope="session")
@@ -110,8 +134,9 @@ BASELINE_NOW = "2026-11-02T10:00:00-03:00"
 
 
 @pytest.fixture
-def clean_db(db, client):
+def clean_db(db, client, mp):
     """Empty bookings and reset the app clock to a known Monday morning."""
+    mp.reset()
     db.execute("truncate reservations, customers restart identity cascade")
     assert client.post("/internal/test/clock", json={"now": BASELINE_NOW}).status_code == 200
     yield

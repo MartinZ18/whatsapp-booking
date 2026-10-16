@@ -50,8 +50,11 @@ def test_valid_key_passes_authentication(client):
 
 @pytest.mark.covers("F18")
 def test_webhook_route_is_exempt_from_api_key(anonymous):
-    # The MercadoPago webhook is signature-checked instead (added with payments).
-    assert anonymous.post("/webhooks/mercadopago", json={}).status_code != 401
+    # The MercadoPago webhook is guarded by its signature instead of the API key:
+    # the rejection must come from the signature check, not from the key check.
+    response = anonymous.post("/webhooks/mercadopago", json={})
+    assert response.status_code == 401
+    assert response.json()["detail"] == "invalid_signature"
 
 
 @pytest.mark.covers("F18")

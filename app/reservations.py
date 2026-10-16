@@ -1,12 +1,13 @@
 """Booking operations. Plain SQL; the unique indexes in the schema are the source of truth."""
 
 from datetime import datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
 
+from app.mercadopago import MercadoPago, ProviderError
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
 
@@ -15,7 +16,8 @@ LIVE = ("pending_payment", "confirmed")
 
 VIEW_SQL = """
     select r.id, r.status, c.phone_e164 as phone, c.name, r.resource_id, r.service_id,
-           r.starts_at, r.ends_at, r.hold_expires_at, r.refund_due, r.reminder_due_at
+           r.starts_at, r.ends_at, r.hold_expires_at, r.refund_due, r.reminder_due_at,
+           r.payment_link
     from reservations r join customers c on c.id = r.customer_id
 """
 
@@ -41,6 +43,7 @@ def view(settings: Settings, r: dict) -> dict:
         "hold_expires_at": _local(settings, r["hold_expires_at"]),
         "refund_due": r["refund_due"],
         "reminder_due_at": _local(settings, r["reminder_due_at"]),
+        "payment_link": r["payment_link"],
     }
 
 
@@ -79,9 +82,36 @@ def free_slots(
     return [s.isoformat() for s in candidates if to_utc(s) not in taken]
 
 
+def _slot_is_free(conn: Connection, resource_id: int, starts: datetime, now: datetime) -> bool:
+    return conn.execute(
+        """select 1 from reservations
+           where resource_id = %s and starts_at = %s
+             and (status = 'confirmed'
+                  or (status = 'pending_payment' and hold_expires_at > %s))""",
+        (resource_id, starts, now),
+    ).fetchone() is None
+
+
+def _deposit_preference(
+    settings: Settings, mp: MercadoPago, reservation_id: UUID, expires_at: datetime
+) -> tuple[str, str]:
+    try:
+        return mp.create_preference(
+            reservation_id=reservation_id,
+            amount=settings.deposit_amount,
+            currency=settings.deposit_currency,
+            notification_url=f"{settings.public_base_url.rstrip('/')}/webhooks/mercadopago",
+            expires_at=expires_at,
+            tz=settings.tz,
+        )
+    except ProviderError as exc:
+        raise _error(503, "payment_provider_unavailable") from exc
+
+
 def create(
     conn: Connection,
     settings: Settings,
+    mp: MercadoPago,
     now: datetime,
     *,
     phone: str,
@@ -92,11 +122,23 @@ def create(
 ) -> dict:
     validate_slot(settings, starts_at, now)
     starts, ends = to_utc(starts_at), to_utc(slot_end(settings, starts_at))
+
+    # Cheap read-only checks first, so a doomed request never reaches MercadoPago.
+    _require_resource(conn, resource_id)
+    if conn.execute("select 1 from services where id = %s", (service_id,)).fetchone() is None:
+        raise _error(404, "service_not_found")
+    if not _slot_is_free(conn, resource_id, starts, now):
+        raise _error(409, "slot_taken")
+    conn.commit()  # no transaction stays open across the network call
+
+    # The preference is created before the booking transaction: if MercadoPago fails
+    # nothing was written, so no hold (and no replaced hold) has to be undone.
+    reservation_id = uuid4()
+    hold_expires_at = now + timedelta(minutes=settings.hold_minutes)
+    preference_id, payment_link = _deposit_preference(settings, mp, reservation_id, hold_expires_at)
+
     try:
         with conn.transaction():
-            _require_resource(conn, resource_id)
-            if conn.execute("select 1 from services where id = %s", (service_id,)).fetchone() is None:
-                raise _error(404, "service_not_found")
             customer_id = conn.execute(
                 """insert into customers (phone_e164, name) values (%s, %s)
                    on conflict (phone_e164) do update set name = excluded.name
@@ -114,13 +156,13 @@ def create(
             )
             created = conn.execute(
                 """insert into reservations
-                       (customer_id, resource_id, service_id, starts_at, ends_at, status,
-                        hold_expires_at, created_at, updated_at)
-                   values (%s, %s, %s, %s, %s, 'pending_payment', %s, %s, %s)
-                   returning id, status, starts_at, hold_expires_at""",
+                       (id, customer_id, resource_id, service_id, starts_at, ends_at, status,
+                        hold_expires_at, mp_preference_id, payment_link, created_at, updated_at)
+                   values (%s, %s, %s, %s, %s, %s, 'pending_payment', %s, %s, %s, %s, %s)
+                   returning id, status, starts_at, hold_expires_at, payment_link""",
                 (
-                    customer_id, resource_id, service_id, starts, ends,
-                    now + timedelta(minutes=settings.hold_minutes), now, now,
+                    reservation_id, customer_id, resource_id, service_id, starts, ends,
+                    hold_expires_at, preference_id, payment_link, now, now,
                 ),
             ).fetchone()
     except UniqueViolation as exc:
@@ -132,7 +174,35 @@ def create(
         "status": created["status"],
         "starts_at": _local(settings, created["starts_at"]),
         "hold_expires_at": _local(settings, created["hold_expires_at"]),
+        "payment_link": created["payment_link"],
     }
+
+
+def refresh_payment_link(
+    conn: Connection, settings: Settings, mp: MercadoPago, now: datetime, reservation_id: UUID
+) -> dict:
+    """Issue a fresh checkout link for a hold that is still valid (retry after a failed payment)."""
+    current = conn.execute(
+        "select status, hold_expires_at from reservations where id = %s", (reservation_id,)
+    ).fetchone()
+    if current is None:
+        raise _error(404, "reservation_not_found")
+    if current["status"] != "pending_payment":
+        raise _error(409, "invalid_state")
+    if current["hold_expires_at"] <= now:
+        raise _error(409, "hold_expired")
+    conn.commit()
+    preference_id, payment_link = _deposit_preference(
+        settings, mp, reservation_id, current["hold_expires_at"]
+    )
+    updated = conn.execute(
+        """update reservations set mp_preference_id = %s, payment_link = %s, updated_at = %s
+           where id = %s and status = 'pending_payment' and hold_expires_at > %s""",
+        (preference_id, payment_link, now, reservation_id, now),
+    )
+    if updated.rowcount == 0:
+        raise _error(409, "invalid_state")
+    return fetch(conn, settings, reservation_id)
 
 
 def reschedule(

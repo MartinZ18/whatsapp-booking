@@ -52,6 +52,7 @@ def create_reservation(request: Request, body: ReservationIn):
         return reservations.create(
             conn,
             settings,
+            request.app.state.mp,
             now,
             phone=phone,
             name=body.name,
@@ -66,6 +67,15 @@ def get_reservation(request: Request, reservation_id: UUID):
     pool, settings, _ = _ctx(request)
     with pool.connection() as conn:
         return reservations.fetch(conn, settings, reservation_id)
+
+
+@router.post("/reservations/{reservation_id}/payment-link")
+def new_payment_link(request: Request, reservation_id: UUID):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        return reservations.refresh_payment_link(
+            conn, settings, request.app.state.mp, now, reservation_id
+        )
 
 
 @router.post("/reservations/{reservation_id}/reschedule")

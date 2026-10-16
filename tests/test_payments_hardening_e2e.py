@@ -481,6 +481,119 @@ def test_a_non_numeric_timestamp_is_rejected(anonymous, client, mp):
     assert mp.payment_requests == []
 
 
+# --- I-4a: the reservation row lock is what serializes DIFFERENT payments --------------------------------
+
+
+def _wait_for_lock_waiters(db, minimum, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        waiting = db.execute(
+            "select count(*) as n from pg_stat_activity "
+            "where datname = current_database() and wait_event_type = 'Lock'"
+        ).fetchone()["n"]
+        if waiting >= minimum:
+            return waiting
+        time.sleep(0.05)
+    raise AssertionError("webhook transactions never reached the blocked point")
+
+
+@pytest.mark.covers("F3", "F2")
+def test_five_different_payments_in_a_stalled_transaction_window_confirm_exactly_one(
+    server, client, db, mp, database_url
+):
+    """Stalls every webhook transaction after it has read the reservation (at the outbox insert).
+
+    Without `select ... for update` on the reservation all five have read `pending_payment` by the
+    time they resume, all "confirm", and none is flagged: five deposits, nothing owed.
+    """
+    created = hold(client)
+    ids = [9001, 9002, 9003, 9004, 9005]
+    for payment_id in ids:
+        mp.set_payment(payment_id, external_reference=created["id"])
+
+    blocker = psycopg.connect(database_url)
+    blocker.execute("lock table outbox_messages in share mode")  # blocks inserts, not reads
+    results = [None] * len(ids)
+
+    def deliver(i, payment_id):
+        with httpx.Client(base_url=server.url, headers={"X-API-Key": API_KEY}, timeout=60) as http:
+            results[i] = notify(http, payment_id)
+
+    threads = [threading.Thread(target=deliver, args=(i, p)) for i, p in enumerate(ids)]
+    try:
+        [t.start() for t in threads]
+        _wait_for_lock_waiters(db, 1)
+        time.sleep(1.5)  # let the others reach their own blocked point
+    finally:
+        blocker.rollback()
+        blocker.close()
+    [t.join() for t in threads]
+
+    assert [r.status_code for r in results] == [200] * 5
+    stored = row(db, created["id"])
+    assert stored["status"] == "confirmed"
+    assert stored["confirming_payment_id"] in {str(i) for i in ids}
+    owed = refund_due_payments(db)
+    assert len(owed) == 4 and stored["confirming_payment_id"] not in owed
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 4}
+    assert all(len(messages_for_payment(db, p)) <= 1 for p in ids)
+
+
+# --- I-4b: the hardest scenario ----------------------------------------------------------------------
+
+
+@pytest.mark.covers("F1", "F2", "F3", "F7", "F8")
+def test_booking_race_then_reschedule_then_late_duplicated_payment(server, client, db, mp):
+    slot_contested, slot_loser, slot_moved = at(TUE, "10:00"), at(TUE, "11:00"), at(TUE, "14:00")
+    ana, beto, carla = "2615550001", "2615550002", "2615550003"
+
+    # 1. Two customers race for the same slot: exactly one wins.
+    races = run_concurrently(
+        server,
+        [lambda http: book(http, ana, slot_contested, "Ana"),
+         lambda http: book(http, beto, slot_contested, "Beto")],
+    )
+    assert sorted(r.status_code for r in races) == [201, 409]
+    winner_response = next(r for r in races if r.status_code == 201)
+    winner = winner_response.json()
+    loser_phone = beto if races[0].status_code == 201 else ana
+
+    # 2. The loser books another slot, pays, and reschedules the paid booking.
+    other = hold(client, loser_phone, slot_loser)
+    pay(client, mp, 9100, other["id"])
+    moved = client.post(f"/reservations/{other['id']}/reschedule", json={"starts_at": slot_moved})
+    assert moved.status_code == 200 and moved.json()["starts_at"].startswith(f"{TUE}T14:00")
+
+    # 3. The winner never pays in time: the hold lapses (unswept) and a third customer books it.
+    travel(client, advance_seconds=16 * 60)
+    third = hold(client, carla, slot_contested)
+    third_before, moved_before = row(db, third["id"]), row(db, other["id"])
+    assert row(db, winner["id"])["status"] == "expired"  # released by the third booking itself
+
+    # 4. The winner's approved payment finally arrives, delivered five times at once.
+    mp.set_payment(9001, external_reference=winner["id"])
+    same = signed(9001)
+    jobs = [lambda http: notify(http, 9001, headers=same)] * 3 + [
+        lambda http: notify(http, 9001, headers=signed(9001)) for _ in range(2)
+    ]
+    responses = run_concurrently(server, jobs)
+
+    assert [r.status_code for r in responses] == [200] * 5
+    orphan = row(db, winner["id"])
+    assert (orphan["status"], orphan["reminder_due_at"]) == ("payment_orphaned", None)
+    assert refund_due_payments(db) == ["9001"]  # exactly the late payment, not the loser's 9100
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 1}
+    assert len(messages_for_payment(db, 9001)) == 1
+    assert row(db, third["id"]) == third_before  # the third customer is untouched
+    assert row(db, other["id"]) == moved_before  # so is the rescheduled, paid booking
+    assert slot_contested not in free_slots(client, TUE)
+
+    # The third customer can still pay and keep the slot.
+    pay(client, mp, 9200, third["id"])
+    assert row(db, third["id"])["status"] == "confirmed"
+    assert refund_due_payments(db) == ["9001"]
+
+
 # --- S-1: money for an unknown reservation is recorded ---------------------------------------------------
 
 

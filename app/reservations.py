@@ -1,0 +1,203 @@
+"""Booking operations. Plain SQL; the unique indexes in the schema are the source of truth."""
+
+from datetime import datetime, timedelta
+from uuid import UUID
+
+from fastapi import HTTPException
+from psycopg import Connection
+from psycopg.errors import UniqueViolation
+
+from app.settings import Settings
+from app.slots import day_slots, slot_end, to_utc, validate_slot
+
+SLOT_INDEX = "reservations_one_live_per_slot"
+LIVE = ("pending_payment", "confirmed")
+
+VIEW_SQL = """
+    select r.id, r.status, c.phone_e164 as phone, c.name, r.resource_id, r.service_id,
+           r.starts_at, r.ends_at, r.hold_expires_at, r.refund_due, r.reminder_due_at
+    from reservations r join customers c on c.id = r.customer_id
+"""
+
+
+def _error(status: int, detail: str) -> HTTPException:
+    return HTTPException(status_code=status, detail=detail)
+
+
+def _local(settings: Settings, moment: datetime | None) -> str | None:
+    return moment.astimezone(settings.tz).isoformat() if moment else None
+
+
+def view(settings: Settings, r: dict) -> dict:
+    return {
+        "id": str(r["id"]),
+        "status": r["status"],
+        "phone": r["phone"],
+        "name": r["name"],
+        "resource_id": r["resource_id"],
+        "service_id": r["service_id"],
+        "starts_at": _local(settings, r["starts_at"]),
+        "ends_at": _local(settings, r["ends_at"]),
+        "hold_expires_at": _local(settings, r["hold_expires_at"]),
+        "refund_due": r["refund_due"],
+        "reminder_due_at": _local(settings, r["reminder_due_at"]),
+    }
+
+
+def fetch(conn: Connection, settings: Settings, reservation_id: UUID) -> dict:
+    found = conn.execute(VIEW_SQL + " where r.id = %s", (reservation_id,)).fetchone()
+    if found is None:
+        raise _error(404, "reservation_not_found")
+    return view(settings, found)
+
+
+def _require_resource(conn: Connection, resource_id: int) -> None:
+    found = conn.execute(
+        "select 1 from resources where id = %s and active", (resource_id,)
+    ).fetchone()
+    if found is None:
+        raise _error(404, "resource_not_found")
+
+
+def free_slots(
+    conn: Connection, settings: Settings, resource_id: int, day, now: datetime
+) -> list[str]:
+    _require_resource(conn, resource_id)
+    candidates = [s for s in day_slots(settings, day) if s > now]
+    if not candidates:
+        return []
+    taken = {
+        r["starts_at"]
+        for r in conn.execute(
+            """select starts_at from reservations
+               where resource_id = %s and starts_at >= %s and starts_at <= %s
+                 and (status = 'confirmed'
+                      or (status = 'pending_payment' and hold_expires_at > %s))""",
+            (resource_id, to_utc(candidates[0]), to_utc(candidates[-1]), now),
+        )
+    }
+    return [s.isoformat() for s in candidates if to_utc(s) not in taken]
+
+
+def create(
+    conn: Connection,
+    settings: Settings,
+    now: datetime,
+    *,
+    phone: str,
+    name: str,
+    resource_id: int,
+    service_id: int,
+    starts_at: datetime,
+) -> dict:
+    validate_slot(settings, starts_at, now)
+    starts, ends = to_utc(starts_at), to_utc(slot_end(settings, starts_at))
+    try:
+        with conn.transaction():
+            _require_resource(conn, resource_id)
+            if conn.execute("select 1 from services where id = %s", (service_id,)).fetchone() is None:
+                raise _error(404, "service_not_found")
+            customer_id = conn.execute(
+                """insert into customers (phone_e164, name) values (%s, %s)
+                   on conflict (phone_e164) do update set name = excluded.name
+                   returning id""",
+                (phone, name),
+            ).fetchone()["id"]
+            # One statement: this customer's older hold is replaced, and any lapsed
+            # hold still sitting on the requested slot is released.
+            conn.execute(
+                """update reservations set status = 'expired', updated_at = %s
+                   where status = 'pending_payment'
+                     and (customer_id = %s
+                          or (resource_id = %s and starts_at = %s and hold_expires_at <= %s))""",
+                (now, customer_id, resource_id, starts, now),
+            )
+            created = conn.execute(
+                """insert into reservations
+                       (customer_id, resource_id, service_id, starts_at, ends_at, status,
+                        hold_expires_at, created_at, updated_at)
+                   values (%s, %s, %s, %s, %s, 'pending_payment', %s, %s, %s)
+                   returning id, status, starts_at, hold_expires_at""",
+                (
+                    customer_id, resource_id, service_id, starts, ends,
+                    now + timedelta(minutes=settings.hold_minutes), now, now,
+                ),
+            ).fetchone()
+    except UniqueViolation as exc:
+        if exc.diag.constraint_name == SLOT_INDEX:
+            raise _error(409, "slot_taken") from exc
+        raise
+    return {
+        "id": str(created["id"]),
+        "status": created["status"],
+        "starts_at": _local(settings, created["starts_at"]),
+        "hold_expires_at": _local(settings, created["hold_expires_at"]),
+    }
+
+
+def reschedule(
+    conn: Connection, settings: Settings, now: datetime, reservation_id: UUID, starts_at: datetime
+) -> dict:
+    try:
+        with conn.transaction():
+            current = conn.execute(
+                "select resource_id, status, hold_expires_at from reservations "
+                "where id = %s for update",
+                (reservation_id,),
+            ).fetchone()
+            if current is None:
+                raise _error(404, "reservation_not_found")
+            if current["status"] not in LIVE:
+                raise _error(409, "invalid_state")
+            if current["status"] == "pending_payment" and current["hold_expires_at"] <= now:
+                raise _error(409, "hold_expired")
+            validate_slot(settings, starts_at, now)
+            starts, ends = to_utc(starts_at), to_utc(slot_end(settings, starts_at))
+            conn.execute(
+                """update reservations set status = 'expired', updated_at = %s
+                   where status = 'pending_payment' and id <> %s and resource_id = %s
+                     and starts_at = %s and hold_expires_at <= %s""",
+                (now, reservation_id, current["resource_id"], starts, now),
+            )
+            # The reminder is re-armed for the new time; a paid reservation stays paid.
+            conn.execute(
+                """update reservations set starts_at = %s, ends_at = %s, updated_at = %s,
+                       reminder_due_at = case when status = 'confirmed'
+                           then %s::timestamptz - interval '24 hours' end,
+                       reminder_claimed_at = null, reminder_sent_at = null
+                   where id = %s""",
+                (starts, ends, now, starts, reservation_id),
+            )
+    except UniqueViolation as exc:
+        if exc.diag.constraint_name == SLOT_INDEX:
+            raise _error(409, "slot_taken") from exc
+        raise
+    return fetch(conn, settings, reservation_id)
+
+
+def cancel(conn: Connection, settings: Settings, now: datetime, reservation_id: UUID) -> dict:
+    with conn.transaction():
+        current = conn.execute(
+            "select status from reservations where id = %s for update", (reservation_id,)
+        ).fetchone()
+        if current is None:
+            raise _error(404, "reservation_not_found")
+        if current["status"] in LIVE:
+            conn.execute(
+                """update reservations set status = 'cancelled', updated_at = %s,
+                       refund_due = (status = 'confirmed'), reminder_due_at = null
+                   where id = %s""",
+                (now, reservation_id),
+            )
+        elif current["status"] != "cancelled":
+            raise _error(409, "invalid_state")
+    return fetch(conn, settings, reservation_id)
+
+
+def expire_holds(conn: Connection, now: datetime) -> int:
+    expired = conn.execute(
+        """update reservations set status = 'expired', updated_at = %s
+           where status = 'pending_payment' and hold_expires_at <= %s""",
+        (now, now),
+    )
+    return expired.rowcount

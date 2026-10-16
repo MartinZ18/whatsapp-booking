@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 # Arbitrary constant: serializes concurrent app starts running migrations.
@@ -14,7 +15,7 @@ def open_pool(database_url: str) -> ConnectionPool:
         timeout=10,
         check=ConnectionPool.check_connection,
         open=False,
-        kwargs={"connect_timeout": 5},
+        kwargs={"connect_timeout": 5, "row_factory": dict_row},
     )
     pool.open(wait=True, timeout=30)
     return pool
@@ -31,7 +32,7 @@ def run_migrations(pool: ConnectionPool, migrations_dir: Path) -> list[str]:
                 "filename text primary key, applied_at timestamptz not null default now())"
             )
             conn.commit()
-            done = {r[0] for r in conn.execute("select filename from schema_migrations")}
+            done = {r["filename"] for r in conn.execute("select filename from schema_migrations")}
             conn.commit()
             for path in sorted(migrations_dir.glob("*.sql")):
                 if path.name in done:

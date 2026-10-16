@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import httpx
 import psycopg
+from psycopg.rows import dict_row
 import pytest
 import uvicorn
 from testcontainers.community.postgres import PostgresContainer
@@ -96,6 +97,25 @@ def client(server):
         base_url=server.url, headers={"X-API-Key": API_KEY}, timeout=15
     ) as http:
         yield http
+
+
+@pytest.fixture
+def db(database_url):
+    with psycopg.connect(database_url, autocommit=True, row_factory=dict_row) as conn:
+        yield conn
+
+
+# Monday 2026-11-02 10:00 in Mendoza (UTC-3, no DST).
+BASELINE_NOW = "2026-11-02T10:00:00-03:00"
+
+
+@pytest.fixture
+def clean_db(db, client):
+    """Empty bookings and reset the app clock to a known Monday morning."""
+    db.execute("truncate reservations, customers restart identity cascade")
+    assert client.post("/internal/test/clock", json={"now": BASELINE_NOW}).status_code == 200
+    yield
+    client.delete("/internal/test/clock")
 
 
 @pytest.fixture

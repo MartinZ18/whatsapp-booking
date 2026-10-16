@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
+from app.routes import router, test_router
 from app.settings import Settings
 
 # (method, path) pairs reachable without the API key.
@@ -29,6 +31,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="WhatsApp booking API", lifespan=lifespan)
     app.state.settings = settings
+    app.state.clock = ControllableClock() if settings.app_env == "test" else Clock()
 
     @app.middleware("http")
     async def require_api_key(request: Request, call_next):
@@ -47,4 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"status": "degraded", "database": "down"}, status_code=503)
         return {"status": "ok", "database": "up"}
 
+    app.include_router(router)
+    if settings.app_env == "test":
+        app.include_router(test_router)
     return app

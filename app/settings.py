@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     database_url: str
     api_key: str
-    # Reduced key for the WhatsApp assistant: availability, booking and /customers/{phone}/...
+    # Reduced key for the WhatsApp assistant: availability, booking and /me/reservations...
     assistant_api_key: str = ""
     app_env: Literal["dev", "test", "prod"] = "dev"
 
@@ -41,6 +41,22 @@ class Settings(BaseSettings):
     migrations_dir: Path = Path(__file__).resolve().parent.parent / "migrations"
 
     @model_validator(mode="after")
+    def validate_api_keys(self) -> "Settings":
+        """Fail closed in every environment: blank, padded or shared keys are config mistakes."""
+        if not self.api_key.strip():
+            raise ValueError("API_KEY must not be empty or blank")
+        if self.api_key != self.api_key.strip():
+            raise ValueError("API_KEY must not have leading or trailing whitespace")
+        if self.assistant_api_key:
+            if not self.assistant_api_key.strip():
+                raise ValueError("ASSISTANT_API_KEY must not be blank")
+            if self.assistant_api_key != self.assistant_api_key.strip():
+                raise ValueError("ASSISTANT_API_KEY must not have leading or trailing whitespace")
+            if self.assistant_api_key.strip() == self.api_key.strip():
+                raise ValueError("ASSISTANT_API_KEY must differ from API_KEY")
+        return self
+
+    @model_validator(mode="after")
     def require_payment_config_in_prod(self) -> "Settings":
         if self.app_env == "prod":
             public_url = self.public_base_url if "public_base_url" in self.model_fields_set else ""
@@ -54,8 +70,6 @@ class Settings(BaseSettings):
                 raise ValueError(f"APP_ENV=prod requires {', '.join(missing)}")
             if not self.assistant_api_key.strip():
                 raise ValueError("APP_ENV=prod requires ASSISTANT_API_KEY")
-            if self.assistant_api_key == self.api_key:
-                raise ValueError("ASSISTANT_API_KEY must differ from API_KEY")
         return self
 
     @property

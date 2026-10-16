@@ -135,6 +135,25 @@ def assistant(server):
 
 
 @pytest.fixture
+def assistant_as(server):
+    """Factory for what n8n really sends: the assistant key plus the sender's fixed phone header."""
+    clients = []
+
+    def make(phone) -> httpx.Client:
+        http = httpx.Client(
+            base_url=server.url,
+            headers={"X-API-Key": ASSISTANT_API_KEY, "X-Customer-Phone": phone},
+            timeout=15,
+        )
+        clients.append(http)
+        return http
+
+    yield make
+    for http in clients:
+        http.close()
+
+
+@pytest.fixture
 def db(database_url):
     with psycopg.connect(database_url, autocommit=True, row_factory=dict_row) as conn:
         yield conn

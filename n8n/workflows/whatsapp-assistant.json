@@ -258,7 +258,7 @@
       "parameters": {
         "toolDescription": "List the free appointment slots (Mendoza local time, ISO 8601) for one day.",
         "method": "GET",
-        "url": "http://api:8000/availability?resource_id=1&date={date}",
+        "url": "http://api:8000/availability",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -270,6 +270,33 @@
               "name": "date",
               "description": "Day to check, format YYYY-MM-DD",
               "type": "string"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "parametersQuery": {
+          "values": [
+            {
+              "name": "resource_id",
+              "valueProvider": "fieldValue",
+              "value": "1"
+            },
+            {
+              "name": "date",
+              "valueProvider": "fieldValue",
+              "value": "{date}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
             }
           ]
         }
@@ -323,11 +350,6 @@
         "parametersBody": {
           "values": [
             {
-              "name": "phone",
-              "valueProvider": "fieldValue",
-              "value": "=+{{ $('Extract Message').item.json.phone }}"
-            },
-            {
               "name": "name",
               "valueProvider": "fieldValue",
               "value": "{name}"
@@ -346,6 +368,17 @@
               "name": "starts_at",
               "valueProvider": "fieldValue",
               "value": "{starts_at}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
             }
           ]
         }
@@ -369,7 +402,7 @@
       "parameters": {
         "toolDescription": "Read the current state of one of the customer's own reservations. Use an id returned by list_my_reservations or book_appointment.",
         "method": "GET",
-        "url": "={{ 'http://api:8000/customers/' + $('Extract Message').item.json.phone + '/reservations/{reservation_id}' }}",
+        "url": "http://api:8000/me/reservations/{reservation_id}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -381,6 +414,17 @@
               "name": "reservation_id",
               "description": "Reservation id (UUID) taken from list_my_reservations or book_appointment, never typed by the customer",
               "type": "string"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
             }
           ]
         }
@@ -404,7 +448,7 @@
       "parameters": {
         "toolDescription": "Move one of the customer's own reservations to another free slot. A paid reservation stays paid.",
         "method": "POST",
-        "url": "={{ 'http://api:8000/customers/' + $('Extract Message').item.json.phone + '/reservations/{reservation_id}/reschedule' }}",
+        "url": "http://api:8000/me/reservations/{reservation_id}/reschedule",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -434,6 +478,17 @@
               "value": "{starts_at}"
             }
           ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
+            }
+          ]
         }
       },
       "credentials": {
@@ -455,7 +510,7 @@
       "parameters": {
         "toolDescription": "Cancel one of the customer's own reservations. Only after the customer explicitly confirmed.",
         "method": "POST",
-        "url": "={{ 'http://api:8000/customers/' + $('Extract Message').item.json.phone + '/reservations/{reservation_id}/cancel' }}",
+        "url": "http://api:8000/me/reservations/{reservation_id}/cancel",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -470,6 +525,17 @@
               "name": "reservation_id",
               "description": "Reservation id (UUID) taken from list_my_reservations or book_appointment, never typed by the customer",
               "type": "string"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
             }
           ]
         }
@@ -493,7 +559,7 @@
       "parameters": {
         "toolDescription": "Issue a fresh deposit payment link for one of the customer's own reservations that is still pending payment.",
         "method": "POST",
-        "url": "={{ 'http://api:8000/customers/' + $('Extract Message').item.json.phone + '/reservations/{reservation_id}/payment-link' }}",
+        "url": "http://api:8000/me/reservations/{reservation_id}/payment-link",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -508,6 +574,17 @@
               "name": "reservation_id",
               "description": "Reservation id (UUID) taken from list_my_reservations or book_appointment, never typed by the customer",
               "type": "string"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
             }
           ]
         }
@@ -531,11 +608,22 @@
       "parameters": {
         "toolDescription": "List the sender's own active future reservations (confirmed, or pending payment with a live hold), with their ids, status and start time in Mendoza local time. Takes no input.",
         "method": "GET",
-        "url": "={{ 'http://api:8000/customers/' + $('Extract Message').item.json.phone + '/reservations' }}",
+        "url": "http://api:8000/me/reservations",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
           "timeout": 15000
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "X-Customer-Phone",
+              "valueProvider": "fieldValue",
+              "value": "=+{{ $('Extract Message').item.json.phone }}"
+            }
+          ]
         }
       },
       "credentials": {

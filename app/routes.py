@@ -3,7 +3,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, StrictInt, field_validator
 
 from app import reservations
@@ -31,7 +31,8 @@ Id = Annotated[StrictInt, BeforeValidator(_ascii_digits_to_int)]
 class ReservationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    phone: str
+    # Operators send it; with the assistant key it must be absent (identity is the header).
+    phone: str | None = None
     name: str
     resource_id: Id
     service_id: Id
@@ -70,10 +71,13 @@ def availability(request: Request, resource_id: int, date: date):
 @router.post("/reservations", status_code=201)
 def create_reservation(request: Request, body: ReservationIn):
     pool, settings, now = _ctx(request)
-    try:
-        phone = normalize_phone(body.phone)
-    except ValueError:
-        raise reject("invalid_phone") from None
+    if getattr(request.state, "assistant_key", False):
+        # Identity was fixed by the trusted caller's header; a body phone can never override it.
+        if "phone" in body.model_fields_set:
+            raise reject("phone_not_allowed")
+        phone = request.state.customer_phone
+    else:
+        phone = _customer_phone(body.phone or "")
     with pool.connection() as conn:
         return reservations.create(
             conn,
@@ -118,9 +122,12 @@ def cancel_reservation(request: Request, reservation_id: UUID):
         return reservations.cancel(conn, settings, now, reservation_id)
 
 
-# --- customer-scoped routes: the phone in the path is the only identity ---------------
-# Callers (the WhatsApp assistant) pass the sender's phone, never a model-supplied value.
-# A reservation of another phone answers 404, exactly like a missing one.
+# --- customer-scoped routes ------------------------------------------------------------
+# Every customer action checks ownership: a reservation of another phone answers 404, exactly like
+# a missing one. Two entry points share the logic:
+#  - /me/reservations...: the assistant's routes. The phone is the verified X-Customer-Phone header
+#    that n8n sets from the WhatsApp sender (see app.main); nothing in the path or body names it.
+#  - /customers/{phone}/reservations...: operator-only (the assistant key is refused upstream).
 
 
 def _customer_phone(phone: str) -> str:
@@ -130,47 +137,102 @@ def _customer_phone(phone: str) -> str:
         raise reject("invalid_phone") from None
 
 
-@router.get("/customers/{phone}/reservations")
-def list_customer_reservations(request: Request, phone: str):
+def _me(request: Request) -> str:
+    phone = getattr(request.state, "customer_phone", None)
+    if phone is None:
+        # The operator key carries no sender identity, so it has nothing to say on /me routes.
+        raise HTTPException(status_code=403, detail="assistant_key_required")
+    return phone
+
+
+def _list(request: Request, phone: str):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        return reservations.list_active(conn, settings, _customer_phone(phone), now)
+        return reservations.list_active(conn, settings, phone, now)
+
+
+def _get(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, _ = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, phone, reservation_id)
+        return reservations.fetch(conn, settings, reservation_id)
+
+
+def _payment_link(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, phone, reservation_id)
+        return reservations.refresh_payment_link(
+            conn, settings, request.app.state.mp, now, reservation_id
+        )
+
+
+def _reschedule(request: Request, phone: str, reservation_id: UUID, body: RescheduleIn):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, phone, reservation_id)
+        return reservations.reschedule(conn, settings, now, reservation_id, body.starts_at)
+
+
+def _cancel(request: Request, phone: str, reservation_id: UUID):
+    pool, settings, now = _ctx(request)
+    with pool.connection() as conn:
+        reservations.require_owner(conn, phone, reservation_id)
+        return reservations.cancel(conn, settings, now, reservation_id)
+
+
+@router.get("/me/reservations")
+def list_my_reservations(request: Request, phone: str = Depends(_me)):
+    return _list(request, phone)
+
+
+@router.get("/me/reservations/{reservation_id}")
+def get_my_reservation(request: Request, reservation_id: UUID, phone: str = Depends(_me)):
+    return _get(request, phone, reservation_id)
+
+
+@router.post("/me/reservations/{reservation_id}/payment-link")
+def new_my_payment_link(request: Request, reservation_id: UUID, phone: str = Depends(_me)):
+    return _payment_link(request, phone, reservation_id)
+
+
+@router.post("/me/reservations/{reservation_id}/reschedule")
+def reschedule_my_reservation(
+    request: Request, reservation_id: UUID, body: RescheduleIn, phone: str = Depends(_me)
+):
+    return _reschedule(request, phone, reservation_id, body)
+
+
+@router.post("/me/reservations/{reservation_id}/cancel")
+def cancel_my_reservation(request: Request, reservation_id: UUID, phone: str = Depends(_me)):
+    return _cancel(request, phone, reservation_id)
+
+
+@router.get("/customers/{phone}/reservations")
+def list_customer_reservations(request: Request, phone: str):
+    return _list(request, _customer_phone(phone))
 
 
 @router.get("/customers/{phone}/reservations/{reservation_id}")
 def get_customer_reservation(request: Request, phone: str, reservation_id: UUID):
-    pool, settings, _ = _ctx(request)
-    with pool.connection() as conn:
-        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
-        return reservations.fetch(conn, settings, reservation_id)
+    return _get(request, _customer_phone(phone), reservation_id)
 
 
 @router.post("/customers/{phone}/reservations/{reservation_id}/payment-link")
 def new_customer_payment_link(request: Request, phone: str, reservation_id: UUID):
-    pool, settings, now = _ctx(request)
-    with pool.connection() as conn:
-        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
-        return reservations.refresh_payment_link(
-            conn, settings, request.app.state.mp, now, reservation_id
-        )
+    return _payment_link(request, _customer_phone(phone), reservation_id)
 
 
 @router.post("/customers/{phone}/reservations/{reservation_id}/reschedule")
 def reschedule_customer_reservation(
     request: Request, phone: str, reservation_id: UUID, body: RescheduleIn
 ):
-    pool, settings, now = _ctx(request)
-    with pool.connection() as conn:
-        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
-        return reservations.reschedule(conn, settings, now, reservation_id, body.starts_at)
+    return _reschedule(request, _customer_phone(phone), reservation_id, body)
 
 
 @router.post("/customers/{phone}/reservations/{reservation_id}/cancel")
 def cancel_customer_reservation(request: Request, phone: str, reservation_id: UUID):
-    pool, settings, now = _ctx(request)
-    with pool.connection() as conn:
-        reservations.require_owner(conn, _customer_phone(phone), reservation_id)
-        return reservations.cancel(conn, settings, now, reservation_id)
+    return _cancel(request, _customer_phone(phone), reservation_id)
 
 
 @router.post("/internal/expire-holds")

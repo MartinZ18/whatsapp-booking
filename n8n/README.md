@@ -28,15 +28,33 @@ booking API (`X-API-Key` header, with one of two keys, see Credentials). Four wo
 | WhatsApp Trigger API (`whatsAppTriggerApi`) | `WhatsApp Trigger` | the inbound trigger (needs the Meta app id and secret) |
 | Groq (`groqApi`) | `Groq` | the chat model of the assistant |
 | Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `API_KEY` (operator) | `Booking API Key` | the three scheduled workflows: `reminders.json`, `notifier.json`, `expire-holds.json` |
-| Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `ASSISTANT_API_KEY` | `Booking Assistant Key` | the seven HTTP tools of `whatsapp-assistant.json` |
+| Header Auth (`httpHeaderAuth`), header name `X-API-Key`, value = the API's `ASSISTANT_API_KEY` | `Booking Assistant Key` | the seven HTTP tools of `whatsapp-assistant.json` (see Threat model) |
 
-Why two keys: the assistant fills part of each tool URL with text from the model. n8n resolves dot
-segments (`..`, `%2e%2e`) when it builds the request, so an injected id like `../../../reservations/<uuid>/cancel`
-could climb out of `/customers/{phone}/...` into an operator route that has no ownership check. The assistant
-key is therefore accepted only on `GET /availability`, `POST /reservations` and `/customers/{phone}/...`;
-any other route answers `403 forbidden_for_assistant_key`, whatever the path looks like. The operator key
-keeps full access and must never be given to the assistant workflow. With `APP_ENV=prod` the API refuses to
-start unless `ASSISTANT_API_KEY` is set and differs from `API_KEY`.
+## Threat model
+
+The attacker controls the text of the WhatsApp message, and therefore everything the language model
+puts into a tool argument: `reservation_id`, `starts_at`, `name`, `service_id`, `date`. n8n holds the
+assistant key and is the trust boundary: it takes the sender's number from the WhatsApp trigger
+(`Extract Message`) and sends it to the API in a fixed header. The model must never be able to change
+WHO the customer is, nor to reach an operator route.
+
+- **Identity is a fixed header.** Every assistant tool sets `X-Customer-Phone` from
+  `$('Extract Message').item.json.phone` as a fixed header parameter (not a model placeholder). With the
+  assistant key the API takes the customer only from that header, normalized. A missing header answers
+  `401 customer_identity_required`; a value that is not an Argentine number (or a repeated header) answers
+  `422 invalid_phone`. No phone appears in any URL or body: `POST /reservations` with a `phone` in the body is
+  rejected with `422 phone_not_allowed`, so a body value can never override the header.
+- **Exact allow-list.** The assistant key is accepted only on these (method, route) pairs; everything else
+  (operator routes, `/customers/{phone}/...`, `/docs`, `/redoc`, `/openapi.json`, HEAD, OPTIONS, trailing-slash
+  variants, unknown paths) answers `403 forbidden_for_assistant_key`, before any body validation. Dot segments
+  (`..`, `%2e%2e`) that the model puts into `{reservation_id}` can therefore only land on a route in this list.
+- **Ownership.** `/me/reservations/{id}...` answers 404 for a reservation of another phone, byte for byte the
+  same as for a missing one.
+- **Operator key.** Keeps full access, ignores `X-Customer-Phone`, and gets `403 assistant_key_required` on
+  `/me/...` (it carries no sender identity). It must never be given to the assistant workflow.
+- **Keys.** The API refuses to start in any environment when `API_KEY` is empty, blank or has leading or
+  trailing whitespace, when `ASSISTANT_API_KEY` is set and is blank or padded, or when the two are equal.
+  With `APP_ENV=prod` `ASSISTANT_API_KEY` is also required.
 
 ## Environment variables
 
@@ -51,10 +69,10 @@ Set on the n8n container (the compose file already sets `BOOKING_API_URL`, `N8N_
 
 Two values are fixed in the assistant's HTTP tools because the tool nodes do not accept expression
 placeholders in the URL: the base URL `http://api:8000` and the resource id `1` (the seeded demo
-resource). To point at another API or resource, search and replace those strings in the six tool
+resource). To point at another API or resource, search and replace the base URL in the seven tool
 nodes (`check_availability`, `book_appointment`, `list_my_reservations`, `get_reservation`,
-`reschedule_appointment`, `cancel_appointment`, `get_new_payment_link`) and in the `resource_id` body
-parameter of `book_appointment`. The service ids
+`reschedule_appointment`, `cancel_appointment`, `get_new_payment_link`) and the resource id in the
+`resource_id` query parameter of `check_availability` and the `resource_id` body parameter of `book_appointment`. The service ids
 (1 = initial consultation, 2 = follow-up) are listed in the system prompt of the `Reservation Assistant` node;
 edit them there if the catalog differs.
 
@@ -85,7 +103,7 @@ reformat the text).
    conversation window kept in memory under the sender's phone.
 4. The agent calls the HTTP tools: `check_availability`, then `book_appointment`, which returns the MercadoPago
    `payment_link`. To see, move, cancel or re-link a booking it first calls `list_my_reservations`.
-   The phone sent to the API always comes from the WhatsApp sender (the trigger), never from the model.
+   The sender's phone reaches the API only in the `X-Customer-Phone` header, set by n8n from the trigger, never from the model.
 5. The agent confirms date and time in Mendoza time, sends the payment link and answers on WhatsApp through
    the `Send Reply` node. If the agent fails, `Send Handoff Notice` tells the customer that a person will follow up.
 6. When MercadoPago confirms the payment, the API queues an outbox message. `notifier.json` claims it each
@@ -110,24 +128,27 @@ consider `EXECUTIONS_DATA_SAVE_ON_ERROR=none`) on the n8n container, because exe
 inputs and outputs of every node.
 
 After a restart the agent forgets earlier turns, but it does not lose the customer's bookings: it calls
-`list_my_reservations` (`GET /customers/{phone}/reservations`) and finds them again by the sender's phone.
+`list_my_reservations` (`GET /me/reservations`) and finds them again by the sender's phone header.
 
 ## Assistant tools and ownership
 
+Every tool sends `X-Customer-Phone` (fixed header, from `Extract Message`) and the `Booking Assistant Key` credential.
+
 | Tool | API call |
 |------|----------|
-| `check_availability` | `GET /availability` |
-| `book_appointment` | `POST /reservations` (body built from structured fields, see below) |
-| `list_my_reservations` | `GET /customers/{phone}/reservations` |
-| `get_reservation` | `GET /customers/{phone}/reservations/{id}` |
-| `reschedule_appointment` | `POST /customers/{phone}/reservations/{id}/reschedule` |
-| `cancel_appointment` | `POST /customers/{phone}/reservations/{id}/cancel` |
-| `get_new_payment_link` | `POST /customers/{phone}/reservations/{id}/payment-link` |
+| `check_availability` | `GET /availability`, with `resource_id` and `date` as structured query parameters (n8n URL-encodes them; the model value is never concatenated into the URL string) |
+| `book_appointment` | `POST /reservations` (body: `name`, `resource_id`, `service_id`, `starts_at`; no phone) |
+| `list_my_reservations` | `GET /me/reservations` |
+| `get_reservation` | `GET /me/reservations/{id}` |
+| `reschedule_appointment` | `POST /me/reservations/{id}/reschedule` |
+| `cancel_appointment` | `POST /me/reservations/{id}/cancel` |
+| `get_new_payment_link` | `POST /me/reservations/{id}/payment-link` |
 
-- `{phone}` is filled by an n8n expression from the WhatsApp trigger (`Extract Message`), not by the model. The
-  API answers 404 for a reservation that belongs to another phone, the same as for a missing one, so a leaked
-  or injected id is useless. The model only supplies the reservation id, which must come from `list_my_reservations`.
-- `book_appointment` sends `phone`, `name`, `resource_id`, `service_id` and `starts_at` as separate body
-  parameters, so n8n JSON-encodes each value; a name with quotes cannot add or override fields. The API also rejects
-  unknown fields and non-integer ids.
-- The plain `/reservations/{id}...` routes stay available for operators and are not wired to any assistant tool, and the assistant key cannot call them.
+- The phone is never part of a URL or body. The API answers 404 for a reservation that belongs to another
+  phone, the same as for a missing one, so a leaked or injected id is useless. The model only supplies the
+  reservation id, which must come from `list_my_reservations`.
+- `book_appointment` sends `name`, `resource_id`, `service_id` and `starts_at` as separate body parameters,
+  so n8n JSON-encodes each value; a name with quotes cannot add or override fields. The API also rejects
+  unknown fields (including `phone`) and non-integer ids.
+- The operator routes `/reservations/{id}...` and `/customers/{phone}/...` are not wired to any assistant
+  tool, and the assistant key gets 403 on them.

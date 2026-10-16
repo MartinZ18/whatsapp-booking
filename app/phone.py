@@ -1,16 +1,19 @@
 import re
 
-_ALLOWED = re.compile(r"^[\d\s().+\-]+$")
+# ASCII only: `\d` and `\s` would otherwise accept Arabic-Indic and other Unicode digits.
+_ALLOWED = re.compile(r"[0-9 	().+\-]+", re.ASCII)
 
 
 def normalize_phone(raw: str) -> str:
     """Return the E.164 form of an Argentine mobile number, or raise ValueError.
 
-    Accepts `+5492615551234`, `2615551234`, `0261 15-555-1234` and similar.
+    Accepted: `+5492615551234`, `54 261 555-1234`, `2615551234`, `0261 15-555-1234` and similar.
+    Anything else is rejected: a number that is not Argentine must never collapse into a +549 one.
     """
-    if not _ALLOWED.match(raw.strip()):
+    text = raw.strip()
+    if not _ALLOWED.fullmatch(text):
         raise ValueError("invalid phone")
-    digits = re.sub(r"\D", "", raw)
+    digits = re.sub(r"[^0-9]", "", text)
 
     if digits.startswith("54") and len(digits) in (12, 13):
         national = digits[2:]
@@ -19,9 +22,12 @@ def normalize_phone(raw: str) -> str:
         elif len(national) != 10:
             raise ValueError("invalid phone")
     else:
-        national = digits[1:] if digits.startswith("0") else digits
-        if len(national) == 12:
-            # Domestic mobile format: area code, then "15", then the subscriber number.
+        if "+" in text:
+            raise ValueError("invalid phone")  # an international number that is not +54
+        trunk = digits.startswith("0")
+        national = digits[1:] if trunk else digits
+        if trunk and len(national) == 12:
+            # Domestic mobile format: 0, area code, then "15", then the subscriber number.
             for area_len in (2, 3, 4):
                 if national[area_len : area_len + 2] == "15":
                     national = national[:area_len] + national[area_len + 2 :]

@@ -2,13 +2,14 @@ import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from starlette.routing import Match, Route
+from starlette.routing import compile_path
 from fastapi.responses import JSONResponse
 
 from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
 from app.delivery import router as delivery_router
 from app.mercadopago import MercadoPago
+from app.phone import normalize_phone
 from app.routes import router, test_router
 from app.settings import Settings
 from app.webhooks import router as webhook_router
@@ -19,33 +20,68 @@ PUBLIC_ROUTES = {
     ("POST", "/webhooks/mercadopago"),  # signature-checked instead
 }
 
-# Route templates the reduced assistant key may call. The check runs as a dependency, after the
-# server has routed the request, and compares the matched route's template, never the raw path.
+# Exact (method, route template) pairs the reduced assistant key may call. Matching is on the
+# routed APIRoute template, never on the raw path: no prefixes, no HEAD/OPTIONS, no docs, no mounts.
 ASSISTANT_ROUTES = {
     ("GET", "/availability"),
     ("POST", "/reservations"),
+    ("GET", "/me/reservations"),
+    ("GET", "/me/reservations/{reservation_id}"),
+    ("POST", "/me/reservations/{reservation_id}/reschedule"),
+    ("POST", "/me/reservations/{reservation_id}/cancel"),
+    ("POST", "/me/reservations/{reservation_id}/payment-link"),
 }
-ASSISTANT_PREFIX = "/customers/{phone}/"
+# Allowed routes that act on behalf of a customer: the identity comes only from CUSTOMER_HEADER.
+IDENTITY_ROUTES = {pair for pair in ASSISTANT_ROUTES if pair[1].startswith("/me/")} | {
+    ("POST", "/reservations")
+}
+CUSTOMER_HEADER = "x-customer-phone"
+
+
+_ASSISTANT_PATTERNS = [
+    (method, template, compile_path(template)[0]) for method, template in sorted(ASSISTANT_ROUTES)
+]
+
+
+def _allowed_pair(request: Request) -> tuple[str, str] | None:
+    """The allow-list entry this exact method and decoded path fully match, else None.
+
+    Compiled from the same templates the routes use, so there is no prefix matching and nothing
+    depends on FastAPI's internal route tree: docs, mounts, HEAD, OPTIONS and unknown paths never
+    match.
+    """
+    path = request.scope["path"]
+    for method, template, pattern in _ASSISTANT_PATTERNS:
+        if request.method == method and pattern.match(path):
+            return method, template
+    return None
 
 
 def restrict_assistant(request: Request) -> None:
+    """Second line of defence, after routing: the matched route must itself be allowed."""
     if not getattr(request.state, "assistant_key", False):
         return
     route = request.scope.get("route")
-    template = getattr(route, "path", None)
-    allowed = template is not None and (
-        (request.method, template) in ASSISTANT_ROUTES or template.startswith(ASSISTANT_PREFIX)
-    )
-    if not allowed:
+    if (request.method, getattr(route, "path", None)) not in ASSISTANT_ROUTES:
         raise HTTPException(status_code=403, detail="forbidden_for_assistant_key")
 
 
-def _is_plain_starlette_route(app: FastAPI, request: Request) -> bool:
-    """True for the built-in docs routes, which carry no dependencies."""
-    return any(
-        type(route) is Route and route.matches(request.scope)[0] is Match.FULL
-        for route in app.router.routes
-    )
+def _forbidden() -> JSONResponse:
+    return JSONResponse({"detail": "forbidden_for_assistant_key"}, status_code=403)
+
+
+def _assistant_identity(request: Request) -> JSONResponse | None:
+    """Set request.state.customer_phone from the fixed header, or return the error response."""
+    values = request.headers.getlist(CUSTOMER_HEADER)
+    if not values:
+        return JSONResponse({"detail": "customer_identity_required"}, status_code=401)
+    try:
+        if len(values) != 1:
+            raise ValueError("more than one identity header")
+        request.state.customer_phone = normalize_phone(values[0])
+    except ValueError:
+        return JSONResponse({"detail": {"reason": "invalid_phone"}}, status_code=422)
+    return None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -81,11 +117,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 if not is_assistant:
                     return JSONResponse({"detail": "invalid_api_key"}, status_code=401)
-                if _is_plain_starlette_route(app, request):
-                    return JSONResponse(
-                        {"detail": "forbidden_for_assistant_key"}, status_code=403
-                    )
+                pair = _allowed_pair(request)
+                if pair is None:
+                    return _forbidden()
                 request.state.assistant_key = True
+                if pair in IDENTITY_ROUTES:
+                    failure = _assistant_identity(request)
+                    if failure is not None:
+                        return failure
         return await call_next(request)
 
     @app.get("/health")

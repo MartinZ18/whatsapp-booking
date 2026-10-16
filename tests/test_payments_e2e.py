@@ -72,6 +72,22 @@ def payments(db):
     return db.execute("select * from payments order by id").fetchall()
 
 
+def refund_due_payments(db):
+    """The operator query: every payment whose money must still be returned."""
+    return [
+        r["mp_payment_id"]
+        for r in db.execute("select mp_payment_id from payments where refund_due order by id")
+    ]
+
+
+def messages_for_payment(db, mp_payment_id):
+    return db.execute(
+        """select o.kind from outbox_messages o join payments p on p.id = o.payment_id
+           where p.mp_payment_id = %s""",
+        (str(mp_payment_id),),
+    ).fetchall()
+
+
 # --- booking creates the payment preference -----------------------------------
 
 
@@ -112,13 +128,14 @@ def test_five_identical_notifications_in_parallel_confirm_once(server, client, d
     [payment] = payments(db)
     assert (payment["mp_payment_id"], payment["status"]) == ("9001", "approved")
 
-    # A later redelivery and a second approved payment change nothing either.
+    # A later redelivery changes nothing; a second approved payment is flagged for refund.
     assert notify(client, 9001).status_code == 200
     mp.set_payment(9002, external_reference=created["id"])
     assert notify(client, 9002).status_code == 200
     assert row(db, created["id"])["status"] == "confirmed"
-    assert outbox(db) == {"payment_confirmed": 1}
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 1}
     assert len(payments(db)) == 2
+    assert refund_due_payments(db) == ["9002"]
 
 
 # --- F2: late payment ------------------------------------------------------------
@@ -419,6 +436,125 @@ def test_refund_notification_for_an_unconfirmed_reservation_changes_nothing(clie
     assert notify(client, 9001).status_code == 200
     assert row(db, created["id"])["status"] == "pending_payment"
     assert outbox(db) == {}
+
+
+# --- extra payments and refunds tied to the confirming payment ----------------------------
+
+
+@pytest.mark.covers("F2", "F3")
+def test_every_extra_approved_payment_on_a_confirmed_reservation_is_refund_due_with_its_own_message(
+    client, db, mp
+):
+    created = hold(client)
+    stale_link = created["payment_link"]
+    assert client.post(f"/reservations/{created['id']}/payment-link").json()["payment_link"] != stale_link
+    for payment_id in (9001, 9002, 9003):  # 9001 pays through the new link, the others through old ones
+        mp.set_payment(payment_id, external_reference=created["id"])
+    assert notify(client, 9001).status_code == 200
+    assert notify(client, 9002).status_code == 200
+    assert notify(client, 9003).status_code == 200
+
+    stored = row(db, created["id"])
+    assert stored["status"] == "confirmed"
+    assert stored["reminder_due_at"] == stored["starts_at"] - timedelta(hours=24)
+    assert refund_due_payments(db) == ["9002", "9003"]
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 2}
+    assert len(messages_for_payment(db, 9002)) == 1 and len(messages_for_payment(db, 9003)) == 1
+
+
+@pytest.mark.covers("F3")
+def test_redelivering_a_duplicate_payment_notification_queues_one_message(server, client, db, mp):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    mp.set_payment(9002, external_reference=created["id"])
+    assert notify(client, 9001).status_code == 200
+    headers = signed(9002)
+
+    responses = run_concurrently(server, [lambda http: notify(http, 9002, headers=headers)] * 3)
+
+    assert [r.status_code for r in responses] == [200] * 3
+    assert len(messages_for_payment(db, 9002)) == 1
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 1}
+    assert refund_due_payments(db) == ["9002"]
+    assert row(db, created["id"])["status"] == "confirmed"
+
+
+@pytest.mark.covers("F19")
+def test_correct_payment_after_a_mismatch_confirms_and_the_mismatched_one_stays_refund_due(
+    client, db, mp
+):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"], amount=100)
+    assert notify(client, 9001).status_code == 200
+    assert row(db, created["id"])["status"] == "payment_mismatch"
+    assert refund_due_payments(db) == ["9001"]  # money is held even though nothing is confirmed
+
+    mp.set_payment(9002, external_reference=created["id"])
+    assert notify(client, 9002).status_code == 200
+
+    stored = row(db, created["id"])
+    assert stored["status"] == "confirmed"
+    assert stored["reminder_due_at"] == stored["starts_at"] - timedelta(hours=24)
+    assert refund_due_payments(db) == ["9001"]
+    assert outbox(db) == {"payment_mismatch": 1, "payment_confirmed": 1}
+    assert SLOT not in free_slots(client, TUE)
+
+
+@pytest.mark.covers("F19", "F2")
+def test_correct_payment_after_a_mismatch_is_orphaned_when_the_slot_was_taken(client, db, mp):
+    first = hold(client, "2615550001")
+    mp.set_payment(9001, external_reference=first["id"], amount=100)
+    assert notify(client, 9001).status_code == 200
+    second = hold(client, "2615550002")  # the mismatch released the slot, someone else books it
+    mp.set_payment(9002, external_reference=first["id"])
+
+    assert notify(client, 9002).status_code == 200
+
+    assert row(db, first["id"])["status"] == "payment_orphaned"
+    assert row(db, second["id"])["status"] == "pending_payment"
+    assert refund_due_payments(db) == ["9001", "9002"]
+    assert outbox(db) == {"payment_mismatch": 1, "payment_orphaned": 1}
+
+
+@pytest.mark.covers("F22")
+def test_refunding_a_duplicate_payment_leaves_the_confirmed_booking_alone(client, db, mp):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    mp.set_payment(9002, external_reference=created["id"])
+    notify(client, 9001)
+    notify(client, 9002)
+    assert refund_due_payments(db) == ["9002"]
+    before = row(db, created["id"])
+
+    mp.set_payment(9002, external_reference=created["id"], status="refunded")
+    assert notify(client, 9002).status_code == 200
+
+    assert row(db, created["id"]) == before  # still confirmed, reminder intact
+    assert refund_due_payments(db) == []
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 1}
+    assert SLOT not in free_slots(client, TUE)
+    assert book(client, "2615550002", SLOT).status_code == 409
+
+
+@pytest.mark.covers("F22")
+def test_refunding_the_confirming_payment_frees_the_slot_but_keeps_other_refunds_pending(
+    client, db, mp
+):
+    created = hold(client)
+    mp.set_payment(9001, external_reference=created["id"])
+    mp.set_payment(9002, external_reference=created["id"])
+    notify(client, 9001)
+    notify(client, 9002)
+
+    mp.set_payment(9001, external_reference=created["id"], status="charged_back")
+    assert notify(client, 9001).status_code == 200
+
+    stored = row(db, created["id"])
+    assert stored["status"] == "refunded" and stored["reminder_due_at"] is None
+    assert refund_due_payments(db) == ["9002"]
+    assert outbox(db) == {"payment_confirmed": 1, "payment_orphaned": 1, "refunded": 1}
+    assert SLOT in free_slots(client, TUE)
+    assert book(client, "2615550002", SLOT).status_code == 201
 
 
 # --- F21: startup guard --------------------------------------------------------------------

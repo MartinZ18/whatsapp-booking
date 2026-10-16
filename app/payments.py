@@ -17,14 +17,33 @@ log = logging.getLogger("app.payments")
 REFUND_STATUSES = ("refunded", "charged_back")
 
 
-def _queue(conn: Connection, settings: Settings, reservation_id: UUID, kind: str) -> None:
+def _queue(
+    conn: Connection,
+    settings: Settings,
+    reservation_id: UUID,
+    kind: str,
+    payment: tuple[int, str] | None = None,
+) -> None:
+    """Queue a message once. With `payment` (row id, MercadoPago id) it is once per payment."""
     detail = reservations.fetch(conn, settings, reservation_id)
     payload = {k: detail[k] for k in ("id", "phone", "name", "starts_at")}
+    if payment is not None:
+        payload["mp_payment_id"] = payment[1]
     conn.execute(
-        """insert into outbox_messages (reservation_id, kind, payload) values (%s, %s, %s)
-           on conflict (reservation_id, kind) do nothing""",
-        (reservation_id, kind, Jsonb(payload)),
+        """insert into outbox_messages (reservation_id, kind, payload, payment_id)
+           values (%s, %s, %s, %s) on conflict do nothing""",
+        (reservation_id, kind, Jsonb(payload), payment[0] if payment else None),
     )
+
+
+def _hold_for_refund(
+    conn: Connection, settings: Settings, reservation_id: UUID, kind: str, payment: tuple[int, str]
+) -> None:
+    """Money is held for this payment: flag it and queue its own message (idempotent)."""
+    conn.execute(
+        "update payments set refund_due = true, updated_at = now() where id = %s", (payment[0],)
+    )
+    _queue(conn, settings, reservation_id, kind, payment)
 
 
 def _flag(conn: Connection, now: datetime, reservation_id: UUID, status: str, refund: bool) -> None:
@@ -35,7 +54,7 @@ def _flag(conn: Connection, now: datetime, reservation_id: UUID, status: str, re
     )
 
 
-def _try_confirm(conn: Connection, now: datetime, res: dict) -> bool:
+def _try_confirm(conn: Connection, now: datetime, res: dict, mp_payment_id: str) -> bool:
     """Confirm if the slot is still ours. False when it is gone or already started."""
     if res["starts_at"] <= now:
         return False
@@ -49,9 +68,10 @@ def _try_confirm(conn: Connection, now: datetime, res: dict) -> bool:
             )
             conn.execute(
                 """update reservations set status = 'confirmed', updated_at = %s,
+                       confirming_payment_id = %s,
                        reminder_due_at = starts_at - interval '24 hours'
                    where id = %s""",
-                (now, res["id"]),
+                (now, mp_payment_id, res["id"]),
             )
     except UniqueViolation as exc:
         if exc.diag.constraint_name != reservations.SLOT_INDEX:
@@ -78,33 +98,47 @@ def apply(conn: Connection, settings: Settings, now: datetime, payment: dict) ->
         if res is None:
             log.warning("payment %s references unknown reservation %s", payment["id"], reservation_id)
             return "unknown_reference"
-        conn.execute(
+        mp_id = str(payment["id"])
+        row = conn.execute(
             """insert into payments (reservation_id, mp_payment_id, status, amount, currency)
                values (%s, %s, %s, %s, %s)
                on conflict (mp_payment_id) do update
                    set status = excluded.status, amount = excluded.amount,
-                       currency = excluded.currency, updated_at = now()""",
-            (reservation_id, str(payment["id"]), status, amount, currency),
-        )
+                       currency = excluded.currency, updated_at = now()
+               returning id""",
+            (reservation_id, mp_id, status, amount, currency),
+        ).fetchone()
+        paid = (row["id"], mp_id)
         current = res["status"]
 
         if status == "approved":
-            if current not in ("pending_payment", "expired", "cancelled"):
-                return "no_change"
-            if amount != settings.deposit_amount or currency != settings.deposit_currency:
-                _flag(conn, now, reservation_id, "payment_mismatch", refund=False)
-                _queue(conn, settings, reservation_id, "payment_mismatch")
+            correct = amount == settings.deposit_amount and currency == settings.deposit_currency
+            if not correct:
+                _hold_for_refund(conn, settings, reservation_id, "payment_mismatch", paid)
+                if current in ("pending_payment", "expired", "cancelled", "payment_mismatch"):
+                    _flag(conn, now, reservation_id, "payment_mismatch", refund=True)
                 return "payment_mismatch"
-            if current != "cancelled" and _try_confirm(conn, now, res):
+            if current == "confirmed" and res["confirming_payment_id"] == mp_id:
+                return "no_change"
+            if current in ("confirmed", "payment_orphaned", "refunded"):
+                _hold_for_refund(conn, settings, reservation_id, "payment_orphaned", paid)
+                return "refund_due"
+            if current != "cancelled" and _try_confirm(conn, now, res, mp_id):
                 _queue(conn, settings, reservation_id, "payment_confirmed")
                 return "confirmed"
+            _hold_for_refund(conn, settings, reservation_id, "payment_orphaned", paid)
             _flag(conn, now, reservation_id, "payment_orphaned", refund=True)
-            _queue(conn, settings, reservation_id, "payment_orphaned")
             return "payment_orphaned"
 
-        if status in REFUND_STATUSES and current == "confirmed":
-            _flag(conn, now, reservation_id, "refunded", refund=False)
-            _queue(conn, settings, reservation_id, "refunded")
-            return "refunded"
+        if status in REFUND_STATUSES:
+            if current == "confirmed" and res["confirming_payment_id"] == mp_id:
+                _flag(conn, now, reservation_id, "refunded", refund=False)
+                _queue(conn, settings, reservation_id, "refunded")
+                return "refunded"
+            # Any other payment: its refund is done; the reservation is not affected.
+            conn.execute(
+                "update payments set refund_due = false, updated_at = now() where id = %s",
+                (paid[0],),
+            )
 
         return "recorded"

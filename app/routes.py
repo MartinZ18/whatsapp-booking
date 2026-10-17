@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Stri
 from app import reservations
 from app.phone import normalize_phone
 from app.errors import SlotRejected
+from app.reservation_store import ReservationStore
 
 router = APIRouter()
 
@@ -64,7 +65,7 @@ def _ctx(request: Request):
 def availability(request: Request, resource_id: int, date: date):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        slots = reservations.free_slots(conn, settings, resource_id, date, now)
+        slots = reservations.free_slots(ReservationStore(conn), settings, resource_id, date, now)
     return {"resource_id": resource_id, "date": date.isoformat(), "slots": slots}
 
 
@@ -80,7 +81,7 @@ def create_reservation(request: Request, body: ReservationIn):
         phone = _customer_phone(body.phone or "")
     with pool.connection() as conn:
         return reservations.create(
-            conn,
+            ReservationStore(conn),
             settings,
             request.app.state.mp,
             now,
@@ -96,7 +97,7 @@ def create_reservation(request: Request, body: ReservationIn):
 def get_reservation(request: Request, reservation_id: UUID):
     pool, settings, _ = _ctx(request)
     with pool.connection() as conn:
-        return reservations.fetch(conn, settings, reservation_id)
+        return reservations.fetch(ReservationStore(conn), settings, reservation_id)
 
 
 @router.post("/reservations/{reservation_id}/payment-link")
@@ -104,7 +105,7 @@ def new_payment_link(request: Request, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
         return reservations.refresh_payment_link(
-            conn, settings, request.app.state.mp, now, reservation_id
+            ReservationStore(conn), settings, request.app.state.mp, now, reservation_id
         )
 
 
@@ -112,14 +113,14 @@ def new_payment_link(request: Request, reservation_id: UUID):
 def reschedule_reservation(request: Request, reservation_id: UUID, body: RescheduleIn):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        return reservations.reschedule(conn, settings, now, reservation_id, body.starts_at)
+        return reservations.reschedule(ReservationStore(conn), settings, now, reservation_id, body.starts_at)
 
 
 @router.post("/reservations/{reservation_id}/cancel")
 def cancel_reservation(request: Request, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        return reservations.cancel(conn, settings, now, reservation_id)
+        return reservations.cancel(ReservationStore(conn), settings, now, reservation_id)
 
 
 # --- customer-scoped routes ------------------------------------------------------------
@@ -148,37 +149,37 @@ def _me(request: Request) -> str:
 def _list(request: Request, phone: str):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        return reservations.list_active(conn, settings, phone, now)
+        return reservations.list_active(ReservationStore(conn), settings, phone, now)
 
 
 def _get(request: Request, phone: str, reservation_id: UUID):
     pool, settings, _ = _ctx(request)
     with pool.connection() as conn:
-        reservations.require_owner(conn, phone, reservation_id)
-        return reservations.fetch(conn, settings, reservation_id)
+        reservations.require_owner(ReservationStore(conn), phone, reservation_id)
+        return reservations.fetch(ReservationStore(conn), settings, reservation_id)
 
 
 def _payment_link(request: Request, phone: str, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        reservations.require_owner(conn, phone, reservation_id)
+        reservations.require_owner(ReservationStore(conn), phone, reservation_id)
         return reservations.refresh_payment_link(
-            conn, settings, request.app.state.mp, now, reservation_id
+            ReservationStore(conn), settings, request.app.state.mp, now, reservation_id
         )
 
 
 def _reschedule(request: Request, phone: str, reservation_id: UUID, body: RescheduleIn):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        reservations.require_owner(conn, phone, reservation_id)
-        return reservations.reschedule(conn, settings, now, reservation_id, body.starts_at)
+        reservations.require_owner(ReservationStore(conn), phone, reservation_id)
+        return reservations.reschedule(ReservationStore(conn), settings, now, reservation_id, body.starts_at)
 
 
 def _cancel(request: Request, phone: str, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
-        reservations.require_owner(conn, phone, reservation_id)
-        return reservations.cancel(conn, settings, now, reservation_id)
+        reservations.require_owner(ReservationStore(conn), phone, reservation_id)
+        return reservations.cancel(ReservationStore(conn), settings, now, reservation_id)
 
 
 @router.get("/me/reservations")
@@ -239,7 +240,7 @@ def cancel_customer_reservation(request: Request, phone: str, reservation_id: UU
 def expire_holds(request: Request):
     pool, _, now = _ctx(request)
     with pool.connection() as conn:
-        return {"expired": reservations.expire_holds(conn, now)}
+        return {"expired": reservations.expire_holds(ReservationStore(conn), now)}
 
 
 # Included only when APP_ENV=test (see create_app); absent from every other environment.

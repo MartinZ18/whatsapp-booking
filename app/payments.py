@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from app import reservations
 from app.payment_gateway import REFUND_STATUSES
+from app.reservation_store import SLOT_INDEX, ReservationStore
 from app.settings import Settings
 
 log = logging.getLogger("app.payments")
@@ -24,7 +25,7 @@ def _queue(
     payment: tuple[int, str] | None = None,
 ) -> None:
     """Queue a message once. With `payment` (row id, MercadoPago id) it is once per payment."""
-    detail = reservations.fetch(conn, settings, reservation_id)
+    detail = reservations.fetch(ReservationStore(conn), settings, reservation_id)
     payload = {k: detail[k] for k in ("id", "phone", "name", "starts_at")}
     if payment is not None:
         payload["mp_payment_id"] = payment[1]
@@ -132,7 +133,7 @@ def _try_confirm(conn: Connection, now: datetime, res: dict, mp_payment_id: str)
                 (now, mp_payment_id, now, res["id"]),
             )
     except UniqueViolation as exc:
-        if exc.diag.constraint_name != reservations.SLOT_INDEX:
+        if exc.diag.constraint_name != SLOT_INDEX:
             raise
         return False
     return True

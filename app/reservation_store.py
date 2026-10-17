@@ -243,3 +243,29 @@ class ReservationStore:
             (now, now),
         )
         return expired.rowcount
+
+    # --- payment-driven changes (locked by the caller's transaction) ---
+
+    def lock_full(self, reservation_id: UUID) -> dict | None:
+        return self.conn.execute(
+            "select * from reservations where id = %s for update", (reservation_id,)
+        ).fetchone()
+
+    def set_status(self, reservation_id: UUID, status: str, now: datetime) -> None:
+        """Move to a terminal-ish status and stop the reminder."""
+        self.conn.execute(
+            """update reservations set status = %s, reminder_due_at = null, updated_at = %s
+               where id = %s""",
+            (status, now, reservation_id),
+        )
+
+    def confirm(self, reservation_id: UUID, mp_payment_id: str, now: datetime) -> None:
+        with _slot_guard():
+            self.conn.execute(
+                """update reservations set status = 'confirmed', updated_at = %s,
+                       confirming_payment_id = %s,
+                       reminder_due_at = case when starts_at - interval '24 hours' >= %s
+                           then starts_at - interval '24 hours' end
+                   where id = %s""",
+                (now, mp_payment_id, now, reservation_id),
+            )

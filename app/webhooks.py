@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from app import payments
 from app.mercadopago import is_payment_id, verify_signature
 from app.payment_gateway import PaymentProviderError
+from app.payment_store import PaymentStore
 
 log = logging.getLogger("app.webhooks")
 router = APIRouter()
@@ -16,7 +17,7 @@ router = APIRouter()
 def _process(app, payment_id: str) -> str:
     payment = app.state.mp.get_payment(payment_id)  # never trust the notification body
     with app.state.pool.connection() as conn:
-        return payments.apply(conn, app.state.settings, app.state.clock.now(), payment)
+        return payments.apply(PaymentStore(conn), app.state.settings, app.state.clock.now(), payment)
 
 
 @router.post("/webhooks/mercadopago")

@@ -10,7 +10,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from app import reservations
-from app.mercadopago import REFUND_STATUSES
+from app.payment_gateway import REFUND_STATUSES
 from app.settings import Settings
 
 log = logging.getLogger("app.payments")

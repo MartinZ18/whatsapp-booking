@@ -10,10 +10,9 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-log = logging.getLogger("app.mercadopago")
+from app.payment_gateway import PaymentProviderError
 
-# Payment statuses that mean the money went back to the payer.
-REFUND_STATUSES = ("refunded", "charged_back")
+log = logging.getLogger("app.mercadopago")
 
 MAX_PAYMENT_ID_LENGTH = 20
 
@@ -28,8 +27,8 @@ def is_payment_id(value: str | None) -> bool:
     )
 
 
-class ProviderError(Exception):
-    """MercadoPago did not give a usable answer (network, timeout, 4xx/5xx, bad payload)."""
+# Same class as the port's error, so `except` on either name catches the same thing.
+ProviderError = PaymentProviderError
 
 
 class MercadoPago:

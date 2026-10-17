@@ -6,7 +6,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from app import payments
-from app.mercadopago import ProviderError, is_payment_id, verify_signature
+from app.mercadopago import is_payment_id, verify_signature
+from app.payment_gateway import PaymentProviderError
 
 log = logging.getLogger("app.webhooks")
 router = APIRouter()
@@ -55,7 +56,7 @@ async def mercadopago_webhook(request: Request):
 
     try:
         outcome = await run_in_threadpool(_process, request.app, data_id)
-    except ProviderError:
+    except PaymentProviderError:
         log.exception("MercadoPago lookup failed for payment %s", data_id)
         return JSONResponse({"detail": "payment_provider_unavailable"}, status_code=503)
     except Exception:

@@ -7,7 +7,7 @@ from psycopg import Connection
 from psycopg.errors import UniqueViolation
 
 from app.errors import Conflict, NotFound, ProviderUnavailable
-from app.mercadopago import REFUND_STATUSES, MercadoPago, ProviderError
+from app.payment_gateway import REFUND_STATUSES, PaymentGateway, PaymentProviderError
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
 
@@ -115,7 +115,7 @@ def _slot_is_free(conn: Connection, resource_id: int, starts: datetime, now: dat
 
 
 def _deposit_preference(
-    settings: Settings, mp: MercadoPago, reservation_id: UUID, expires_at: datetime
+    settings: Settings, mp: PaymentGateway, reservation_id: UUID, expires_at: datetime
 ) -> tuple[str, str]:
     try:
         return mp.create_preference(
@@ -126,14 +126,14 @@ def _deposit_preference(
             expires_at=expires_at,
             tz=settings.tz,
         )
-    except ProviderError as exc:
+    except PaymentProviderError as exc:
         raise ProviderUnavailable() from exc
 
 
 def create(
     conn: Connection,
     settings: Settings,
-    mp: MercadoPago,
+    mp: PaymentGateway,
     now: datetime,
     *,
     phone: str,
@@ -201,7 +201,7 @@ def create(
 
 
 def refresh_payment_link(
-    conn: Connection, settings: Settings, mp: MercadoPago, now: datetime, reservation_id: UUID
+    conn: Connection, settings: Settings, mp: PaymentGateway, now: datetime, reservation_id: UUID
 ) -> dict:
     """Issue a fresh checkout link for a hold that is still valid (retry after a failed payment)."""
     current = conn.execute(

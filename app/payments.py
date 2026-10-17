@@ -8,14 +8,14 @@ from uuid import UUID
 from app import reservations
 from app.errors import Conflict
 from app.payment_gateway import REFUND_STATUSES
-from app.payment_store import PaymentStore
+from app.repositories import PaymentRepository
 from app.settings import Settings
 
 log = logging.getLogger("app.payments")
 
 
 def _queue(
-    store: PaymentStore,
+    store: PaymentRepository,
     settings: Settings,
     reservation_id: UUID,
     kind: str,
@@ -30,14 +30,14 @@ def _queue(
 
 
 def _hold_for_refund(
-    store: PaymentStore, settings: Settings, reservation_id: UUID, kind: str, payment: tuple[int, str]
+    store: PaymentRepository, settings: Settings, reservation_id: UUID, kind: str, payment: tuple[int, str]
 ) -> None:
     """Money is held for this payment: flag it and queue its own message (idempotent)."""
     store.mark_refund_due(payment[0])
     _queue(store, settings, reservation_id, kind, payment)
 
 
-def _flag(store: PaymentStore, now: datetime, reservation_id: UUID, status: str) -> None:
+def _flag(store: PaymentRepository, now: datetime, reservation_id: UUID, status: str) -> None:
     """Move the reservation to a terminal-ish status. What is owed back lives on the payments."""
     store.reservations.set_status(reservation_id, status, now)
 
@@ -65,7 +65,7 @@ def _is_stale(previous: dict, status: str, updated: datetime | None) -> bool:
 
 
 def _record_unknown_reference(
-    store: PaymentStore, reference: UUID, payment: dict, updated: datetime | None
+    store: PaymentRepository, reference: UUID, payment: dict, updated: datetime | None
 ) -> str:
     """Money that names no reservation of ours: keep it visible as owed (S-1). Own transaction."""
     mp_id, status = str(payment["id"]), payment["status"]
@@ -86,7 +86,7 @@ def _record_unknown_reference(
     return "refund_due" if owed else "unknown_reference"
 
 
-def _try_confirm(store: PaymentStore, now: datetime, res: dict, mp_payment_id: str) -> bool:
+def _try_confirm(store: PaymentRepository, now: datetime, res: dict, mp_payment_id: str) -> bool:
     """Confirm if the slot is still ours. False when it is gone or already started."""
     if res["starts_at"] <= now:
         return False
@@ -101,7 +101,7 @@ def _try_confirm(store: PaymentStore, now: datetime, res: dict, mp_payment_id: s
     return True
 
 
-def apply(store: PaymentStore, settings: Settings, now: datetime, payment: dict) -> str:
+def apply(store: PaymentRepository, settings: Settings, now: datetime, payment: dict) -> str:
     """Apply one fetched payment inside a single transaction. Returns an outcome label."""
     try:
         reservation_id = UUID(str(payment.get("external_reference") or ""))

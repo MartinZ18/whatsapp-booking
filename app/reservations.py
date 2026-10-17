@@ -1,11 +1,11 @@
-"""Booking operations. SQL lives in ReservationStore; the schema's unique indexes stay the source of truth."""
+"""Booking operations. SQL lives behind ReservationRepository; the schema's unique indexes stay the source of truth."""
 
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from app.errors import Conflict, NotFound, ProviderUnavailable
 from app.payment_gateway import PaymentGateway, PaymentProviderError
-from app.reservation_store import ReservationStore
+from app.repositories import ReservationRepository
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
 
@@ -33,33 +33,33 @@ def view(settings: Settings, r: dict) -> dict:
     }
 
 
-def fetch(store: ReservationStore, settings: Settings, reservation_id: UUID) -> dict:
+def fetch(store: ReservationRepository, settings: Settings, reservation_id: UUID) -> dict:
     found = store.view_row(reservation_id)
     if found is None:
         raise NotFound("reservation_not_found")
     return view(settings, found)
 
 
-def require_owner(store: ReservationStore, phone: str, reservation_id: UUID) -> None:
+def require_owner(store: ReservationRepository, phone: str, reservation_id: UUID) -> None:
     """404 unless the reservation belongs to this phone; identical to a missing reservation."""
     if not store.is_owned_by(phone, reservation_id):
         raise NotFound("reservation_not_found")
 
 
 def list_active(
-    store: ReservationStore, settings: Settings, phone: str, now: datetime
+    store: ReservationRepository, settings: Settings, phone: str, now: datetime
 ) -> list[dict]:
     """A customer's live future reservations: confirmed, or pending with an unexpired hold."""
     return [view(settings, r) for r in store.active_views(phone, now)]
 
 
-def _require_resource(store: ReservationStore, resource_id: int) -> None:
+def _require_resource(store: ReservationRepository, resource_id: int) -> None:
     if not store.resource_is_active(resource_id):
         raise NotFound("resource_not_found")
 
 
 def free_slots(
-    store: ReservationStore, settings: Settings, resource_id: int, day, now: datetime
+    store: ReservationRepository, settings: Settings, resource_id: int, day, now: datetime
 ) -> list[str]:
     _require_resource(store, resource_id)
     candidates = [s for s in day_slots(settings, day) if s > now]
@@ -86,7 +86,7 @@ def _deposit_preference(
 
 
 def create(
-    store: ReservationStore,
+    store: ReservationRepository,
     settings: Settings,
     mp: PaymentGateway,
     now: datetime,
@@ -140,7 +140,7 @@ def create(
 
 
 def refresh_payment_link(
-    store: ReservationStore,
+    store: ReservationRepository,
     settings: Settings,
     mp: PaymentGateway,
     now: datetime,
@@ -164,7 +164,7 @@ def refresh_payment_link(
 
 
 def reschedule(
-    store: ReservationStore,
+    store: ReservationRepository,
     settings: Settings,
     now: datetime,
     reservation_id: UUID,
@@ -186,7 +186,7 @@ def reschedule(
 
 
 def cancel(
-    store: ReservationStore, settings: Settings, now: datetime, reservation_id: UUID
+    store: ReservationRepository, settings: Settings, now: datetime, reservation_id: UUID
 ) -> dict:
     with store.transaction():
         current = store.lock_for_cancel(reservation_id)
@@ -201,5 +201,5 @@ def cancel(
     return fetch(store, settings, reservation_id)
 
 
-def expire_holds(store: ReservationStore, now: datetime) -> int:
+def expire_holds(store: ReservationRepository, now: datetime) -> int:
     return store.expire_lapsed_holds(now)

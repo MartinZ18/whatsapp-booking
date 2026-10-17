@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Stri
 
 from app import reservations
 from app.phone import normalize_phone
-from app.slots import reject
+from app.errors import SlotRejected
 
 router = APIRouter()
 
@@ -74,7 +74,7 @@ def create_reservation(request: Request, body: ReservationIn):
     if getattr(request.state, "assistant_key", False):
         # Identity was fixed by the trusted caller's header; a body phone can never override it.
         if "phone" in body.model_fields_set:
-            raise reject("phone_not_allowed")
+            raise SlotRejected("phone_not_allowed")
         phone = request.state.customer_phone
     else:
         phone = _customer_phone(body.phone or "")
@@ -134,7 +134,7 @@ def _customer_phone(phone: str) -> str:
     try:
         return normalize_phone(phone)
     except ValueError:
-        raise reject("invalid_phone") from None
+        raise SlotRejected("invalid_phone") from None
 
 
 def _me(request: Request) -> str:

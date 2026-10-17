@@ -1,7 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import HTTPException
-
+from app.errors import SlotRejected
 from app.settings import Settings
 
 
@@ -26,18 +25,18 @@ def day_slots(settings: Settings, day: date) -> list[datetime]:
 def validate_slot(settings: Settings, starts_at: datetime, now: datetime) -> None:
     """Raise 422 with a reason unless `starts_at` is a bookable slot start."""
     if starts_at <= now:
-        raise reject("in_the_past")
+        raise SlotRejected("in_the_past")
     local = starts_at.astimezone(settings.tz)
     if local.weekday() not in settings.workday_numbers:
-        raise reject("non_workday")
+        raise SlotRejected("non_workday")
     minute = _minutes(local.time())
     if not _minutes(settings.opening_time) <= minute < _minutes(settings.closing_time):
-        raise reject("outside_hours")
+        raise SlotRejected("outside_hours")
     on_grid = (minute - _minutes(settings.opening_time)) % settings.slot_minutes == 0
     if not on_grid or local.second or local.microsecond:
-        raise reject("not_on_slot_grid")
+        raise SlotRejected("not_on_slot_grid")
     if minute + settings.slot_minutes > _minutes(settings.closing_time):
-        raise reject("outside_hours")
+        raise SlotRejected("outside_hours")
 
 
 def slot_end(settings: Settings, starts_at: datetime) -> datetime:
@@ -46,7 +45,3 @@ def slot_end(settings: Settings, starts_at: datetime) -> datetime:
 
 def to_utc(moment: datetime) -> datetime:
     return moment.astimezone(timezone.utc)
-
-
-def reject(reason: str) -> HTTPException:
-    return HTTPException(status_code=422, detail={"reason": reason})

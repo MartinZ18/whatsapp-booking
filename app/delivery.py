@@ -7,10 +7,11 @@ until the lease ends, and only the holder of the current claim token can mark it
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from psycopg import Connection
 from pydantic import BaseModel, Field
 
+from app.errors import Conflict, NotFound
 from app.reservations import _local
 from app.settings import Settings
 
@@ -23,10 +24,6 @@ class ClaimIn(BaseModel):
 
 class AckIn(BaseModel):
     claim_token: str = Field(min_length=1)
-
-
-def _stale() -> HTTPException:
-    return HTTPException(status_code=409, detail="stale_claim")
 
 
 def claim_reminders(
@@ -78,9 +75,9 @@ def ack_reminder(conn: Connection, now: datetime, reservation_id: UUID, token: s
             (reservation_id,),
         ).fetchone()
         if current is None:
-            raise HTTPException(status_code=404, detail="reservation_not_found")
+            raise NotFound("reservation_not_found")
         if current["status"] != "confirmed" or current["reminder_claim_token"] != token:
-            raise _stale()
+            raise Conflict("stale_claim")
         sent_at = current["reminder_sent_at"]
         if sent_at is None:  # a repeated valid ack keeps the first timestamp
             sent_at = now
@@ -125,9 +122,9 @@ def ack_outbox(conn: Connection, now: datetime, message_id: int, token: str) -> 
             (message_id,),
         ).fetchone()
         if current is None:
-            raise HTTPException(status_code=404, detail="message_not_found")
+            raise NotFound("message_not_found")
         if current["claim_token"] != token:
-            raise _stale()
+            raise Conflict("stale_claim")
         sent_at = current["sent_at"]
         if sent_at is None:
             sent_at = now

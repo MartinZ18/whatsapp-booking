@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
 from app.delivery import router as delivery_router
+from app.errors import DomainError
 from app.mercadopago import MercadoPago
 from app.phone import normalize_phone
 from app.routes import router, test_router
@@ -101,6 +102,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="WhatsApp booking API", lifespan=lifespan, dependencies=[Depends(restrict_assistant)]
     )
+    @app.exception_handler(DomainError)
+    def domain_error(request: Request, exc: DomainError):
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+
     app.state.settings = settings
     app.state.mp = MercadoPago(
         settings.mp_api_base, settings.mp_access_token, settings.mp_timeout_seconds

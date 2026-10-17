@@ -3,10 +3,10 @@
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from fastapi import HTTPException
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
 
+from app.errors import Conflict, NotFound, ProviderUnavailable
 from app.mercadopago import REFUND_STATUSES, MercadoPago, ProviderError
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
@@ -22,10 +22,6 @@ VIEW_SQL = """
                     where p.reservation_id = r.id and p.refund_due) as refund_due
     from reservations r join customers c on c.id = r.customer_id
 """
-
-
-def _error(status: int, detail: str) -> HTTPException:
-    return HTTPException(status_code=status, detail=detail)
 
 
 def _local(settings: Settings, moment: datetime | None) -> str | None:
@@ -52,7 +48,7 @@ def view(settings: Settings, r: dict) -> dict:
 def fetch(conn: Connection, settings: Settings, reservation_id: UUID) -> dict:
     found = conn.execute(VIEW_SQL + " where r.id = %s", (reservation_id,)).fetchone()
     if found is None:
-        raise _error(404, "reservation_not_found")
+        raise NotFound("reservation_not_found")
     return view(settings, found)
 
 
@@ -64,7 +60,7 @@ def require_owner(conn: Connection, phone: str, reservation_id: UUID) -> None:
         (reservation_id, phone),
     ).fetchone()
     if owned is None:
-        raise _error(404, "reservation_not_found")
+        raise NotFound("reservation_not_found")
 
 
 def list_active(conn: Connection, settings: Settings, phone: str, now: datetime) -> list[dict]:
@@ -85,7 +81,7 @@ def _require_resource(conn: Connection, resource_id: int) -> None:
         "select 1 from resources where id = %s and active", (resource_id,)
     ).fetchone()
     if found is None:
-        raise _error(404, "resource_not_found")
+        raise NotFound("resource_not_found")
 
 
 def free_slots(
@@ -131,7 +127,7 @@ def _deposit_preference(
             tz=settings.tz,
         )
     except ProviderError as exc:
-        raise _error(503, "payment_provider_unavailable") from exc
+        raise ProviderUnavailable() from exc
 
 
 def create(
@@ -152,9 +148,9 @@ def create(
     # Cheap read-only checks first, so a doomed request never reaches MercadoPago.
     _require_resource(conn, resource_id)
     if conn.execute("select 1 from services where id = %s", (service_id,)).fetchone() is None:
-        raise _error(404, "service_not_found")
+        raise NotFound("service_not_found")
     if not _slot_is_free(conn, resource_id, starts, now):
-        raise _error(409, "slot_taken")
+        raise Conflict("slot_taken")
     conn.commit()  # no transaction stays open across the network call
 
     # The preference is created before the booking transaction: if MercadoPago fails
@@ -193,7 +189,7 @@ def create(
             ).fetchone()
     except UniqueViolation as exc:
         if exc.diag.constraint_name == SLOT_INDEX:
-            raise _error(409, "slot_taken") from exc
+            raise Conflict("slot_taken") from exc
         raise
     return {
         "id": str(created["id"]),
@@ -212,11 +208,11 @@ def refresh_payment_link(
         "select status, hold_expires_at from reservations where id = %s", (reservation_id,)
     ).fetchone()
     if current is None:
-        raise _error(404, "reservation_not_found")
+        raise NotFound("reservation_not_found")
     if current["status"] != "pending_payment":
-        raise _error(409, "invalid_state")
+        raise Conflict("invalid_state")
     if current["hold_expires_at"] <= now:
-        raise _error(409, "hold_expired")
+        raise Conflict("hold_expired")
     conn.commit()
     preference_id, payment_link = _deposit_preference(
         settings, mp, reservation_id, current["hold_expires_at"]
@@ -227,7 +223,7 @@ def refresh_payment_link(
         (preference_id, payment_link, now, reservation_id, now),
     )
     if updated.rowcount == 0:
-        raise _error(409, "invalid_state")
+        raise Conflict("invalid_state")
     return fetch(conn, settings, reservation_id)
 
 
@@ -242,11 +238,11 @@ def reschedule(
                 (reservation_id,),
             ).fetchone()
             if current is None:
-                raise _error(404, "reservation_not_found")
+                raise NotFound("reservation_not_found")
             if current["status"] not in LIVE:
-                raise _error(409, "invalid_state")
+                raise Conflict("invalid_state")
             if current["status"] == "pending_payment" and current["hold_expires_at"] <= now:
-                raise _error(409, "hold_expired")
+                raise Conflict("hold_expired")
             validate_slot(settings, starts_at, now)
             starts, ends = to_utc(starts_at), to_utc(slot_end(settings, starts_at))
             conn.execute(
@@ -268,7 +264,7 @@ def reschedule(
             )
     except UniqueViolation as exc:
         if exc.diag.constraint_name == SLOT_INDEX:
-            raise _error(409, "slot_taken") from exc
+            raise Conflict("slot_taken") from exc
         raise
     return fetch(conn, settings, reservation_id)
 
@@ -280,7 +276,7 @@ def cancel(conn: Connection, settings: Settings, now: datetime, reservation_id: 
             (reservation_id,),
         ).fetchone()
         if current is None:
-            raise _error(404, "reservation_not_found")
+            raise NotFound("reservation_not_found")
         if current["status"] in LIVE:
             conn.execute(
                 """update reservations set status = 'cancelled', updated_at = %s,
@@ -297,7 +293,7 @@ def cancel(conn: Connection, settings: Settings, now: datetime, reservation_id: 
                     (reservation_id, current["confirming_payment_id"], list(REFUND_STATUSES)),
                 )
         elif current["status"] != "cancelled":
-            raise _error(409, "invalid_state")
+            raise Conflict("invalid_state")
     return fetch(conn, settings, reservation_id)
 
 

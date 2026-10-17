@@ -114,6 +114,17 @@ modes (F1 to F23) it covers. After a run, `reports/e2e-report.md` lists the comm
 table per failure mode (a mode without tests shows `NOT COVERED`) and every test result;
 `reports/e2e-junit.xml` has the JUnit output.
 
+### Architecture checks
+
+```bash
+lint-imports
+```
+
+The `.importlinter` contract fails if the domain modules (`reservations`, `payments`, `slots`,
+`errors`, `payment_gateway`, `repositories`) import, directly or through another module,
+FastAPI, Starlette, psycopg or the adapters (`mercadopago`, the `*_store` modules, `routes`,
+`webhooks`, `main`, `db`).
+
 ## Status and limitations
 
 - The n8n workflows are validated (JSON parses, `validate_workflow` reports no errors) but have never run

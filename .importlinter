@@ -1,0 +1,25 @@
+[importlinter]
+root_package = app
+include_external_packages = True
+
+[importlinter:contract:domain-independence]
+name = Domain does not depend on frameworks or adapters
+type = forbidden
+source_modules =
+    app.reservations
+    app.payments
+    app.slots
+    app.errors
+    app.payment_gateway
+    app.repositories
+forbidden_modules =
+    fastapi
+    starlette
+    psycopg
+    app.mercadopago
+    app.reservation_store
+    app.payment_store
+    app.routes
+    app.webhooks
+    app.main
+    app.db

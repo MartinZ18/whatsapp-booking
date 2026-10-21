@@ -24,6 +24,15 @@ VIEW_SQL = """
     from reservations r join customers c on c.id = r.customer_id
 """
 
+# A customer's live future reservations (params: phone, now, now); shared with the perf test.
+ACTIVE_VIEWS_SQL = (
+    VIEW_SQL
+    + """ where c.phone_e164 = %s and r.starts_at > %s
+            and (r.status = 'confirmed'
+                 or (r.status = 'pending_payment' and r.hold_expires_at > %s))
+          order by r.starts_at"""
+)
+
 
 @contextmanager
 def _slot_guard():
@@ -62,14 +71,7 @@ class ReservationStore:
         )
 
     def active_views(self, phone: str, now: datetime) -> list[dict]:
-        return self.conn.execute(
-            VIEW_SQL
-            + """ where c.phone_e164 = %s and r.starts_at > %s
-                    and (r.status = 'confirmed'
-                         or (r.status = 'pending_payment' and r.hold_expires_at > %s))
-                  order by r.starts_at""",
-            (phone, now, now),
-        ).fetchall()
+        return self.conn.execute(ACTIVE_VIEWS_SQL, (phone, now, now)).fetchall()
 
     def resource_is_active(self, resource_id: int) -> bool:
         return (

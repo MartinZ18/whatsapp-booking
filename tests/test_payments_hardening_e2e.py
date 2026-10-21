@@ -290,7 +290,7 @@ def test_migration_006_moves_the_legacy_reservation_flag_onto_payments(database_
 
         applied = run_migrations(pool, MIGRATIONS)
 
-        assert [name[:3] for name in applied] == ["006"]
+        assert [name[:3] for name in applied][:1] == ["006"]  # later migrations may follow
         with pool.connection() as conn:
             owed = [
                 r["mp_payment_id"]

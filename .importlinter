@@ -12,6 +12,7 @@ source_modules =
     app.errors
     app.payment_gateway
     app.repositories
+    app.rate_limit
 forbidden_modules =
     fastapi
     starlette
@@ -19,6 +20,7 @@ forbidden_modules =
     app.mercadopago
     app.reservation_store
     app.payment_store
+    app.memory_rate_limiter
     app.routes
     app.webhooks
     app.main

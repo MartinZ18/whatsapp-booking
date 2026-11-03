@@ -70,7 +70,7 @@ services:
       # Execution logs would otherwise keep message text (may contain health data).
       EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
     ports:
-      - "5678:5678"
+      - "127.0.0.1:5678:5678"
     volumes:
       - n8n_data:/home/node/.n8n
     depends_on:

@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Stri
 
 from app import reservations
 from app.phone import normalize_phone
+from app.rate_limit import enforce
 from app.errors import SlotRejected
 from app.reservation_store import ReservationStore
 
@@ -84,6 +85,7 @@ def create_reservation(request: Request, body: ReservationIn):
             ReservationStore(conn),
             settings,
             request.app.state.mp,
+            request.app.state.limiter,
             now,
             phone=phone,
             name=body.name,
@@ -180,6 +182,17 @@ def _cancel(request: Request, phone: str, reservation_id: UUID):
     with pool.connection() as conn:
         reservations.require_owner(ReservationStore(conn), phone, reservation_id)
         return reservations.cancel(ReservationStore(conn), settings, now, reservation_id)
+
+
+@router.post("/me/messages")
+def accept_message(request: Request, phone: str = Depends(_me)):
+    """n8n calls this before the LLM for every inbound message; 429 means: reply "wait", no model call."""
+    _, settings, now = _ctx(request)
+    enforce(
+        request.app.state.limiter, "messages", phone, settings.rate_limit_messages,
+        settings.rate_limit_messages_window_seconds, now,
+    )
+    return {"allowed": True}
 
 
 @router.get("/me/reservations")

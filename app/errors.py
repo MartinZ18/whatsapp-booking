@@ -30,3 +30,17 @@ class ProviderUnavailable(DomainError):
 
     def __init__(self):
         super().__init__("payment_provider_unavailable")
+
+
+class RateLimited(DomainError):
+    status = 429
+
+    def __init__(self, retry_after_seconds: int):
+        super().__init__(
+            {
+                "reason": "rate_limited",
+                "retry_after_seconds": retry_after_seconds,
+                "message": "Too many requests. Please wait a moment and try again.",
+            }
+        )
+        self.retry_after_seconds = retry_after_seconds

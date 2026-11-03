@@ -8,7 +8,8 @@ from fastapi.responses import JSONResponse
 from app.clock import Clock, ControllableClock
 from app.db import open_pool, run_migrations
 from app.delivery import router as delivery_router
-from app.errors import DomainError
+from app.errors import DomainError, RateLimited
+from app.memory_rate_limiter import MemoryRateLimiter
 from app.mercadopago import MercadoPago
 from app.phone import normalize_phone
 from app.routes import router, test_router
@@ -26,6 +27,7 @@ PUBLIC_ROUTES = {
 ASSISTANT_ROUTES = {
     ("GET", "/availability"),
     ("POST", "/reservations"),
+    ("POST", "/me/messages"),
     ("GET", "/me/reservations"),
     ("GET", "/me/reservations/{reservation_id}"),
     ("POST", "/me/reservations/{reservation_id}/reschedule"),
@@ -104,12 +106,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     @app.exception_handler(DomainError)
     def domain_error(request: Request, exc: DomainError):
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+        headers = None
+        if isinstance(exc, RateLimited):
+            headers = {"Retry-After": str(exc.retry_after_seconds)}
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status, headers=headers)
 
     app.state.settings = settings
     app.state.mp = MercadoPago(
         settings.mp_api_base, settings.mp_access_token, settings.mp_timeout_seconds
     )
+    app.state.limiter = MemoryRateLimiter()
     app.state.clock = ControllableClock() if settings.app_env == "test" else Clock()
 
     @app.middleware("http")

@@ -66,7 +66,7 @@ Prerequisites: Docker and, for the tests, Python 3.13.
 
 ```bash
 cp .env.example .env        # then edit the keys; never commit .env
-docker compose up --build   # postgres, api (:8000), n8n (:5678)
+docker compose up --build   # postgres, api (127.0.0.1:8000 only), n8n (:5678)
 curl http://localhost:8000/health
 # {"status":"ok","database":"up"}
 ```
@@ -82,13 +82,15 @@ Read by `app/settings.py`; `docker-compose.yml` forwards the ones marked "compos
 | Variable | Required in prod | Default | Purpose |
 |----------|------------------|---------|---------|
 | `DATABASE_URL` | yes | none (compose points it at the postgres service) | Postgres connection string |
-| `API_KEY` | yes | none (compose: `change-me`) | Operator key for `X-API-Key`; non-blank, no surrounding whitespace |
+| `API_KEY` | yes | none (compose requires it) | Operator key for `X-API-Key`; non-blank, no surrounding whitespace; the app refuses to start with empty or `change-me` |
 | `ASSISTANT_API_KEY` | yes | empty, assistant disabled | Scoped key for the n8n assistant; must differ from `API_KEY` |
 | `APP_ENV` | yes (`prod`) | `dev` | `dev`, `test` or `prod`; `prod` enforces the required MercadoPago settings; `test` enables a clock endpoint, never use in production |
 | `BUSINESS_TZ` | no | `America/Argentina/Mendoza` | Business timezone (compose) |
 | `SLOT_MINUTES` | no | `30` | Slot grid size (compose) |
 | `OPENING_TIME`, `CLOSING_TIME` | no | `09:00`, `18:00` | Business hours (compose) |
 | `WORKDAYS` | no | `mon,tue,wed,thu,fri` | Days that take bookings (compose) |
+| `RATE_LIMIT_MESSAGES` / `RATE_LIMIT_MESSAGES_WINDOW_SECONDS` | no | `20` / `600` | Per-number inbound messages allowed before the LLM runs. n8n must call `POST /me/messages` (assistant key + `X-Customer-Phone`) first; `429` + `Retry-After` means reply "please wait" and skip the model |
+| `RATE_LIMIT_HOLDS` / `RATE_LIMIT_HOLDS_WINDOW_SECONDS` | no | `10` / `3600` | Per-number temporary holds (`POST /reservations`); over the limit answers `429` and creates nothing. Counters are in memory: run one API worker |
 | `HOLD_MINUTES` | no | `15` | How long a pending reservation holds its slot (compose) |
 | `REMINDER_LEASE_MINUTES` | no | `10` | Lease on a claimed reminder |
 | `OUTBOX_LEASE_MINUTES` | no | `5` | Lease on a claimed outbox message |

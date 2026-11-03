@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from app.errors import Conflict, NotFound, ProviderUnavailable
 from app.payment_gateway import PaymentGateway, PaymentProviderError
+from app.rate_limit import RateLimiter, enforce
 from app.repositories import ReservationRepository
 from app.settings import Settings
 from app.slots import day_slots, slot_end, to_utc, validate_slot
@@ -89,6 +90,7 @@ def create(
     store: ReservationRepository,
     settings: Settings,
     mp: PaymentGateway,
+    limiter: RateLimiter,
     now: datetime,
     *,
     phone: str,
@@ -107,6 +109,12 @@ def create(
     if not store.slot_is_free(resource_id, starts, now):
         raise Conflict("slot_taken")
     store.commit()  # no transaction stays open across the network call
+
+    # Counted only once the request is a real hold attempt, so a busy slot or a typo costs nothing.
+    enforce(
+        limiter, "holds", phone, settings.rate_limit_holds,
+        settings.rate_limit_holds_window_seconds, now,
+    )
 
     # The preference is created before the booking transaction: if MercadoPago fails
     # nothing was written, so no hold (and no replaced hold) has to be undone.

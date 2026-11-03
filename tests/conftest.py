@@ -105,6 +105,10 @@ def payment_settings(database_url, mp, **overrides) -> Settings:
         mp_api_base=mp.url,
         public_base_url=PUBLIC_BASE_URL,
         mp_timeout_seconds=1.5,
+        # The shared suite books many holds for a few phones inside one frozen hour; the limits
+        # themselves are exercised in test_rate_limit_e2e.py with a server of their own.
+        rate_limit_messages=100_000,
+        rate_limit_holds=100_000,
     )
     return Settings(**{**values, **overrides})
 

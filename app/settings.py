@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     # How far the signed `ts` of a webhook may be from now (past or future) before it is rejected.
     mp_webhook_tolerance_seconds: int = Field(default=300, gt=0)
 
+    # Per-phone limits (sliding window). Messages gate the WhatsApp -> LLM flow; holds gate new
+    # temporary reservation holds.
+    rate_limit_messages: int = Field(default=20, gt=0)
+    rate_limit_messages_window_seconds: int = Field(default=600, gt=0)
+    rate_limit_holds: int = Field(default=10, gt=0)
+    rate_limit_holds_window_seconds: int = Field(default=3600, gt=0)
+
     migrations_dir: Path = Path(__file__).resolve().parent.parent / "migrations"
 
     @model_validator(mode="after")
@@ -47,6 +54,8 @@ class Settings(BaseSettings):
         """Fail closed in every environment: blank, padded or shared keys are config mistakes."""
         if not self.api_key.strip():
             raise ValueError("API_KEY must not be empty or blank")
+        if self.api_key.strip().lower() == "change-me":
+            raise ValueError("API_KEY must be changed from the 'change-me' placeholder")
         if self.api_key != self.api_key.strip():
             raise ValueError("API_KEY must not have leading or trailing whitespace")
         if self.assistant_api_key:

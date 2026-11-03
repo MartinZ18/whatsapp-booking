@@ -35,11 +35,12 @@ class ProviderUnavailable(DomainError):
 class RateLimited(DomainError):
     status = 429
 
-    def __init__(self, retry_after_seconds: int):
+    def __init__(self, retry_after_seconds: int, notify: bool = True):
         super().__init__(
             {
                 "reason": "rate_limited",
                 "retry_after_seconds": retry_after_seconds,
+                "notify": notify,
                 "message": "Too many requests. Please wait a moment and try again.",
             }
         )

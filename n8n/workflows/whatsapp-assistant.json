@@ -728,6 +728,40 @@
           "name": "WhatsApp Cloud API"
         }
       }
+    },
+    {
+      "id": "64fe2e81-41cc-59d9-a3ed-7d931e2ee810",
+      "name": "Should Notify",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "735fb0f7-dd31-5a89-92cb-0b0f36818cf1",
+              "leftValue": "={{ $json.statusCode !== 429 || ($json.body && $json.body.detail && $json.body.detail.notify === true) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
     }
   ],
   "connections": {
@@ -899,7 +933,7 @@
         ],
         [
           {
-            "node": "Send Limit Notice",
+            "node": "Should Notify",
             "type": "main",
             "index": 0
           }
@@ -917,11 +951,23 @@
         ],
         [
           {
-            "node": "Send Limit Notice",
+            "node": "Should Notify",
             "type": "main",
             "index": 0
           }
         ]
+      ]
+    },
+    "Should Notify": {
+      "main": [
+        [
+          {
+            "node": "Send Limit Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
       ]
     }
   },

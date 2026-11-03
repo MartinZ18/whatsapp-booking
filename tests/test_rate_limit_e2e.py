@@ -248,3 +248,34 @@ def test_a_burst_of_parallel_holds_from_one_number_cannot_exceed_the_limit(
 
     assert sorted(codes) == [201] * HOLDS_LIMIT + [429] * (len(slots) - HOLDS_LIMIT)
     assert len(mp.preferences) == HOLDS_LIMIT
+
+
+def test_the_wait_notice_is_requested_once_per_block_and_per_number(sender, operator):
+    # A flooder must not get one outbound WhatsApp reply per message: only the first refusal of a
+    # block says notify=true, and each number keeps its own state.
+    a, b = sender(A), sender(B)
+
+    def refused(http):
+        response = http.post("/me/messages")
+        assert response.status_code == 429
+        return response.json()["detail"]["notify"]
+
+    for _ in range(MESSAGES_LIMIT):
+        assert a.post("/me/messages").status_code == 200
+        assert b.post("/me/messages").status_code == 200
+
+    assert refused(a) is True
+    assert refused(a) is False
+    assert refused(b) is True  # B's first refusal is not hidden by A's
+    assert refused(a) is False
+    assert refused(b) is False
+
+    tick(operator, WINDOW + 1)  # the window frees up and the number is accepted again
+    for _ in range(MESSAGES_LIMIT):
+        assert a.post("/me/messages").status_code == 200
+    assert refused(a) is True  # blocked again: one new notice
+    assert refused(a) is False
+    for _ in range(MESSAGES_LIMIT):
+        assert b.post("/me/messages").status_code == 200
+    assert refused(b) is True  # B's second block is independent of A's
+    assert refused(a) is False

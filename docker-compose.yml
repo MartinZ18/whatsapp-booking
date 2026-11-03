@@ -17,7 +17,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql://booking:booking@postgres:5432/booking
-      API_KEY: ${API_KEY:-change-me}
+      API_KEY: ${API_KEY:?set API_KEY in .env (not empty, not change-me)}
       ASSISTANT_API_KEY: ${ASSISTANT_API_KEY:-}
       APP_ENV: ${APP_ENV:-dev}
       BUSINESS_TZ: ${BUSINESS_TZ:-America/Argentina/Mendoza}
@@ -35,8 +35,12 @@ services:
       REMINDER_LEASE_MINUTES: ${REMINDER_LEASE_MINUTES:-10}
       OUTBOX_LEASE_MINUTES: ${OUTBOX_LEASE_MINUTES:-5}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+      RATE_LIMIT_MESSAGES: ${RATE_LIMIT_MESSAGES:-20}
+      RATE_LIMIT_MESSAGES_WINDOW_SECONDS: ${RATE_LIMIT_MESSAGES_WINDOW_SECONDS:-600}
+      RATE_LIMIT_HOLDS: ${RATE_LIMIT_HOLDS:-10}
+      RATE_LIMIT_HOLDS_WINDOW_SECONDS: ${RATE_LIMIT_HOLDS_WINDOW_SECONDS:-3600}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy

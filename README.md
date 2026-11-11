@@ -1,6 +1,7 @@
 # WhatsApp booking
 
-A booking service for small clinics and practices (plus one winery-visit pilot). A customer books a
+A booking service designed for small clinics and practices, or any business that books fixed slots
+(winery visits, for example). It is a personal project and has no real customers. A customer books a
 slot over WhatsApp, pays a deposit through MercadoPago, and gets a reminder 24 hours before the
 appointment. A FastAPI + Postgres API owns all state and every hard case (races, duplicate or late
 payment webhooks, rescheduling); n8n only handles the channel side (WhatsApp in and out, an LLM
@@ -133,7 +134,5 @@ FastAPI, Starlette, psycopg or the adapters (`mercadopago`, the `*_store` module
   live: there are no Meta, Groq or MercadoPago accounts yet.
 - No automatic refunds in v1. Cancelled-after-payment, orphaned and mismatched payments are only flagged
   for a person to refund.
-- Payments hardening (task T3b) is pending and should land before a real pilot; see
-  `odd/tasks/booking-core.md`.
 - Delivery of reminders and notifications is at-least-once: a run that outlives its lease can send twice.
 - Out of scope for v1: admin panel, Google Calendar sync, deployment.

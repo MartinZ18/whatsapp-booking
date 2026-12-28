@@ -107,7 +107,8 @@ def new_payment_link(request: Request, reservation_id: UUID):
     pool, settings, now = _ctx(request)
     with pool.connection() as conn:
         return reservations.refresh_payment_link(
-            ReservationStore(conn), settings, request.app.state.mp, now, reservation_id
+            ReservationStore(conn), settings, request.app.state.mp, request.app.state.limiter,
+            now, reservation_id, phone=None,
         )
 
 
@@ -166,7 +167,8 @@ def _payment_link(request: Request, phone: str, reservation_id: UUID):
     with pool.connection() as conn:
         reservations.require_owner(ReservationStore(conn), phone, reservation_id)
         return reservations.refresh_payment_link(
-            ReservationStore(conn), settings, request.app.state.mp, now, reservation_id
+            ReservationStore(conn), settings, request.app.state.mp, request.app.state.limiter,
+            now, reservation_id, phone=phone,
         )
 
 

@@ -81,12 +81,16 @@ def test_payment_link_refreshes_share_a_per_number_budget_and_refusals_skip_merc
         )
         assert created.status_code == 201, created.text
         rid = created.json()["id"]
-        statuses = [me.post(f"/me/reservations/{rid}/payment-link").status_code for _ in range(12)]
+        replies = [me.post(f"/me/reservations/{rid}/payment-link") for _ in range(12)]
+        stored = me.get(f"/me/reservations/{rid}").json()
+    statuses = [r.status_code for r in replies]
 
     accepted = statuses.count(200)
     assert 429 in statuses, statuses
     assert len(mp.preferences) == 1 + accepted  # a refused refresh never reached MercadoPago
-    assert accepted <= HOLDS_LIMIT
+    assert accepted == HOLDS_LIMIT - 1  # the hold itself already spent one use of the shared budget
+    last_accepted = [r.json() for r in replies if r.status_code == 200][-1]
+    assert stored["payment_link"] == last_accepted["payment_link"]  # refusals left the link alone
     assert db.execute("select status from reservations where id = %s", (rid,)).fetchone()["status"] == "pending_payment"
 
 

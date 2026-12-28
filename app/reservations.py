@@ -151,10 +151,17 @@ def refresh_payment_link(
     store: ReservationRepository,
     settings: Settings,
     mp: PaymentGateway,
+    limiter: RateLimiter,
     now: datetime,
     reservation_id: UUID,
+    *,
+    phone: str | None,
 ) -> dict:
-    """Issue a fresh checkout link for a hold that is still valid (retry after a failed payment)."""
+    """Issue a fresh checkout link for a hold that is still valid (retry after a failed payment).
+
+    Each link is a new MercadoPago preference, so it spends the same per-number budget as a hold.
+    `phone` is None only on the operator route, which does not act for a customer.
+    """
     current = store.hold_state(reservation_id)
     if current is None:
         raise NotFound("reservation_not_found")
@@ -163,6 +170,11 @@ def refresh_payment_link(
     if current["hold_expires_at"] <= now:
         raise Conflict("hold_expired")
     store.commit()
+    if phone is not None:
+        enforce(
+            limiter, "holds", phone, settings.rate_limit_holds,
+            settings.rate_limit_holds_window_seconds, now,
+        )
     preference_id, payment_link = _deposit_preference(
         settings, mp, reservation_id, current["hold_expires_at"]
     )

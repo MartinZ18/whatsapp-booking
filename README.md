@@ -91,7 +91,7 @@ Read by `app/settings.py`; `docker-compose.yml` forwards the ones marked "compos
 | `OPENING_TIME`, `CLOSING_TIME` | no | `09:00`, `18:00` | Business hours (compose) |
 | `WORKDAYS` | no | `mon,tue,wed,thu,fri` | Days that take bookings (compose) |
 | `RATE_LIMIT_MESSAGES` / `RATE_LIMIT_MESSAGES_WINDOW_SECONDS` | no | `20` / `600` | Per-number inbound messages allowed before the LLM runs. n8n must call `POST /me/messages` (assistant key + `X-Customer-Phone`) first; `429` + `Retry-After` means reply "please wait" and skip the model |
-| `RATE_LIMIT_HOLDS` / `RATE_LIMIT_HOLDS_WINDOW_SECONDS` | no | `10` / `3600` | Per-number temporary holds (`POST /reservations`); over the limit answers `429` and creates nothing. Counters are in memory: run one API worker |
+| `RATE_LIMIT_HOLDS` / `RATE_LIMIT_HOLDS_WINDOW_SECONDS` | no | `10` / `3600` | Per-number temporary holds (`POST /reservations`) and fresh payment links, which share the budget because each one creates a MercadoPago preference; over the limit answers `429` and creates nothing. Counters are in memory: run one API worker |
 | `HOLD_MINUTES` | no | `15` | How long a pending reservation holds its slot (compose) |
 | `REMINDER_LEASE_MINUTES` | no | `10` | Lease on a claimed reminder |
 | `OUTBOX_LEASE_MINUTES` | no | `5` | Lease on a claimed outbox message |
@@ -132,6 +132,9 @@ FastAPI, Starlette, psycopg or the adapters (`mercadopago`, the `*_store` module
 
 - The n8n workflows are validated (JSON parses, `validate_workflow` reports no errors) but have never run
   live: there are no Meta, Groq or MercadoPago accounts yet.
+- Known security gaps, each one an `xfail(strict)` test in `tests/security/`: n8n shares the Docker network with
+  Postgres, failed n8n executions keep the message text, the text-only notice skips the message limit,
+  baseline response headers are missing, 422 bodies echo the rejected input, and containers are not hardened.
 - No automatic refunds in v1. Cancelled-after-payment, orphaned and mismatched payments are only flagged
   for a person to refund.
 - Delivery of reminders and notifications is at-least-once: a run that outlives its lease can send twice.
